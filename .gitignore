@@ -2,6 +2,7 @@ keys/
 *.key
 .env
 pool-ledger.json
+withdrawal-queue.json
 note.json
 mina-shield-note-*.json
 node_modules/
@@ -11,4 +12,3 @@ ui/dist/
 cache/
 *.log
 .DS_Store
-withdrawal-queue.json
