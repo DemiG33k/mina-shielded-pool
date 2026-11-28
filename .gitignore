@@ -1,22 +1,13 @@
-# Private keys & local state (NEVER commit)
 keys/
 *.key
 .env
 pool-ledger.json
-
-# Dependencies & compiled build outputs
+note.json
+mina-shield-note-*.json
 node_modules/
 ui/node_modules/
 build/
 ui/dist/
-
-# o1js Pickles proving cache
 cache/
-
-# Logs & OS files
 *.log
 .DS_Store
-
-# Secret withdrawal notes
-note.json
-mina-shield-note-*.json
