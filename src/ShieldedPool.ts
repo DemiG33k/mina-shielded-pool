@@ -98,6 +98,8 @@ export class ShieldedPool extends SmartContract {
   }
 }
 
+const DENOMINATION_100 = UInt64.from(100_000_000_000);
+
 export class ShieldedPool100 extends SmartContract {
   @state(Field) commitmentsRoot = State<Field>();
   @state(Field) nullifiersRoot = State<Field>();
@@ -127,7 +129,7 @@ export class ShieldedPool100 extends SmartContract {
 
     const sender = this.sender.getAndRequireSignature();
     const payerUpdate = AccountUpdate.createSigned(sender);
-    payerUpdate.send({ to: this.address, amount: DENOMINATION });
+    payerUpdate.send({ to: this.address, amount: DENOMINATION_100 });
 
     const newRoot = witness.calculateRoot(commitment);
     this.commitmentsRoot.set(newRoot);
@@ -167,7 +169,7 @@ export class ShieldedPool100 extends SmartContract {
     relayer.isEmpty().assertFalse();
     relayerFee.assertLessThanOrEqual(MAX_RELAYER_FEE);
 
-    const recipientAmount = DENOMINATION.sub(relayerFee);
+    const recipientAmount = DENOMINATION_100.sub(relayerFee);
     this.send({ to: recipient, amount: recipientAmount });
     this.send({ to: relayer, amount: relayerFee });
 
