@@ -1,8 +1,27 @@
 import { useEffect, useState, type ChangeEvent } from 'react';
 import './App.css';
 
+type TierId = '10' | '100';
+
+interface TierInfo {
+  tier: TierId;
+  label: string;
+  denomination: string;
+  relayerFee: string;
+  netPayout: string;
+  deployed: boolean;
+  circuitReady: boolean;
+  compileError?: string;
+  zkAppAddress: string;
+  poolBalance: string;
+  nextIndex: string;
+  treeSynced?: boolean;
+  rpcError?: string;
+}
+
 interface QueuedJob {
   id: string;
+  tier?: TierId;
   leafIndex: string;
   recipientAddress: string;
   executeAfter: number;
@@ -14,19 +33,11 @@ interface QueuedJob {
 }
 
 interface PoolInfo {
-  circuitReady: boolean;
-  compileError?: string;
   proverStatus?: string;
   proverBusy?: boolean;
   proxyActive?: boolean;
-  treeSynced?: boolean;
-  rpcError?: string;
-  zkAppAddress: string;
   relayerAddress: string;
-  denomination: string;
-  relayerFee: string;
-  poolBalance: string;
-  nextIndex: string;
+  tiers: Record<TierId, TierInfo>;
   queue?: QueuedJob[];
 }
 
@@ -74,6 +85,7 @@ async function encryptNote(noteObj: any, passphrase: string) {
   return {
     encrypted: true,
     cipher: 'AES-256-GCM',
+    tier: noteObj.tier || '10',
     leafIndex: noteObj.leafIndex,
     zkAppAddress: noteObj.zkAppAddress,
     salt: bytesToB64(salt),
@@ -97,6 +109,7 @@ async function decryptNote(encObj: any, passphrase: string) {
 
 export default function App() {
   const [pool, setPool] = useState<PoolInfo | null>(null);
+  const [selectedTier, setSelectedTier] = useState<TierId>('10');
   const [walletAddr, setWalletAddr] = useState('');
   const [walletBalance, setWalletBalance] = useState('');
   const [tab, setTab] = useState<'shield' | 'unshield'>('shield');
@@ -119,6 +132,8 @@ export default function App() {
   const [minCrowd, setMinCrowd] = useState(1);
   const [withdrawStatus, setWithdrawStatus] = useState('');
   const [withdrawTxHash, setWithdrawTxHash] = useState('');
+
+  const activePool: TierInfo | undefined = pool?.tiers?.[selectedTier];
 
   async function refreshPool() {
     try {
@@ -151,6 +166,23 @@ export default function App() {
     return () => clearInterval(timer);
   }, [busy, tab]);
 
+  // Auto-select matching pool tier when a note is pasted or uploaded
+  useEffect(() => {
+    try {
+      const parsed = JSON.parse(noteInput);
+      if (parsed.tier === '100' || parsed.tier === 100) {
+        setSelectedTier('100');
+      } else if (
+        pool?.tiers?.['100']?.zkAppAddress &&
+        parsed.zkAppAddress === pool.tiers['100'].zkAppAddress
+      ) {
+        setSelectedTier('100');
+      } else if (parsed.tier === '10' || parsed.tier === 10) {
+        setSelectedTier('10');
+      }
+    } catch {}
+  }, [noteInput, pool]);
+
   async function connectAuro() {
     const mina = (window as any).mina;
     if (!mina) {
@@ -172,13 +204,14 @@ export default function App() {
     const jsonStr = JSON.stringify(payload, null, 2);
     setLastNoteJson(jsonStr);
 
+    const tierTag = noteObj.tier === '100' ? '100mina-' : '';
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = useEncryption
-      ? `mina-shield-note-${noteObj.leafIndex}.enc.json`
-      : `mina-shield-note-${noteObj.leafIndex}.json`;
+      ? `mina-shield-note-${tierTag}${noteObj.leafIndex}.enc.json`
+      : `mina-shield-note-${tierTag}${noteObj.leafIndex}.json`;
     a.click();
     URL.revokeObjectURL(url);
   }
@@ -200,7 +233,7 @@ export default function App() {
         const res = await fetch('/api/import-note', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ note: parsed }),
+          body: JSON.stringify({ note: parsed, tier: selectedTier }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Import failed');
@@ -215,26 +248,28 @@ export default function App() {
   }
 
   async function handleShield() {
-    if (!pool || !walletAddr || !pool.circuitReady || busy) return;
+    if (!activePool || !walletAddr || !activePool.circuitReady || busy) return;
     setDepositTxHash('');
     setBusy(true);
     try {
-      setDepositStatus('Step 1/3: Connecting to pi-rubberduck prover...');
+      setDepositStatus(`Step 1/3 (${activePool.label}): Connecting to pi-rubberduck prover...`);
       const res = await fetch('/api/build-deposit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ depositorAddress: walletAddr }),
+        body: JSON.stringify({ depositorAddress: walletAddr, tier: selectedTier }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to build deposit');
 
       await downloadNoteFile(data.note);
-      setDepositStatus('Secret note downloaded! Approve the 10 MINA transaction in Auro Wallet...');
+      setDepositStatus(
+        `Secret note downloaded! Approve the ${activePool.label} transaction in Auro Wallet...`
+      );
 
       const mina = (window as any).mina;
       const sent = await mina.sendTransaction({
         transaction: data.txJson,
-        feePayer: { fee: 0.1, memo: 'Shield 10 MINA' },
+        feePayer: { fee: 0.1, memo: `Shield ${activePool.label}` },
       });
 
       if (sent?.hash) {
@@ -268,7 +303,7 @@ export default function App() {
   }
 
   async function handleUnshield() {
-    if (!pool || !pool.circuitReady || busy) return;
+    if (!activePool || !activePool.circuitReady || busy) return;
     setWithdrawTxHash('');
     setBusy(true);
     try {
@@ -298,6 +333,7 @@ export default function App() {
             recipientAddress: recipientAddr.trim(),
             maxDelaySeconds: delaySeconds,
             minPoolDeposits: minCrowd,
+            tier: selectedTier,
           }),
         });
         const qData = await qRes.json();
@@ -307,7 +343,7 @@ export default function App() {
         setUnlockPassphrase('');
         setGeneratedWallet(null);
         setWithdrawStatus(
-          `Scheduled in server stealth queue (executes after ${new Date(
+          `Scheduled ${qData.tier} MINA withdrawal in stealth queue (executes after ${new Date(
             qData.executeAfter
           ).toLocaleTimeString()} once pool has ≥ ${qData.minPoolDeposits} deposits). You can safely close this tab!`
         );
@@ -315,13 +351,14 @@ export default function App() {
         return;
       }
 
-      setWithdrawStatus('Step 1/4: Connecting to pi-rubberduck prover...');
+      setWithdrawStatus(`Step 1/4 (${activePool.label}): Connecting to pi-rubberduck prover...`);
       const relayRes = await fetch('/api/relay-withdraw', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           note: parsedNote,
           recipientAddress: recipientAddr.trim(),
+          tier: selectedTier,
         }),
       });
       const relayData = await relayRes.json();
@@ -349,8 +386,8 @@ export default function App() {
     await refreshPool();
   }
 
-  const circuitReady = Boolean(pool?.circuitReady);
-  const crowdCount = Number(pool?.nextIndex || 0);
+  const circuitReady = Boolean(activePool?.circuitReady);
+  const crowdCount = Number(activePool?.nextIndex || 0);
   const crowdLabel =
     crowdCount >= 10
       ? 'Strong Crowd'
@@ -372,7 +409,7 @@ export default function App() {
           <span className="dot" />
           <div>
             <h1>MINA SHIELDED POOL</h1>
-            <p>Zero-Knowledge Commitment–Nullifier Vault · Stealth Relayer</p>
+            <p>Zero-Knowledge Multi-Tier Privacy Vault · Stealth Relayer</p>
           </div>
         </div>
 
@@ -390,20 +427,44 @@ export default function App() {
         </div>
       </header>
 
+      <div className="tier-bar">
+        <span>Pool Denomination Tier</span>
+        <div className="tier-pills">
+          <button
+            className={selectedTier === '10' ? 'tier-pill active' : 'tier-pill'}
+            onClick={() => setSelectedTier('10')}
+          >
+            10 MINA Pool
+          </button>
+          <button
+            className={selectedTier === '100' ? 'tier-pill active' : 'tier-pill'}
+            onClick={() => setSelectedTier('100')}
+          >
+            100 MINA Pool
+          </button>
+        </div>
+      </div>
+
       <section className="stats-grid">
         <div className="stat-card">
-          <label>Shielded Pool TVL</label>
-          <strong>{pool ? (Number(pool.poolBalance) / 1e9).toFixed(1) : '—'} MINA</strong>
-          <span>Fixed 10 MINA denomination</span>
+          <label>{selectedTier} MINA Pool TVL</label>
+          <strong>{activePool ? (Number(activePool.poolBalance) / 1e9).toFixed(1) : '—'} MINA</strong>
+          <span>Fixed {selectedTier} MINA denomination</span>
         </div>
         <div className="stat-card">
-          <label>Anonymity Set</label>
+          <label>Anonymity Set ({selectedTier} MINA)</label>
           <strong>{crowdCount} Deposits</strong>
           <span className={`badge ${crowdCount >= 3 ? 'good' : 'warn'}`}>{crowdLabel}</span>
         </div>
         <div className="stat-card">
           <label>ZK Prover & Privacy</label>
-          <strong>{circuitReady ? 'Ready' : 'Loading...'}</strong>
+          <strong>
+            {!activePool?.deployed
+              ? 'Not Deployed'
+              : circuitReady
+              ? 'Ready'
+              : 'Compiling...'}
+          </strong>
           <span>{pool?.proxyActive ? 'Proxy Active · Pi 4 Prover' : 'Pi 4 Native Prover'}</span>
         </div>
       </section>
@@ -414,7 +475,7 @@ export default function App() {
             className={tab === 'shield' ? 'tab active' : 'tab'}
             onClick={() => setTab('shield')}
           >
-            1. Shield (Deposit 10 MINA)
+            1. Shield (Deposit {selectedTier} MINA)
           </button>
           <button
             className={tab === 'unshield' ? 'tab active' : 'tab'}
@@ -424,13 +485,24 @@ export default function App() {
           </button>
         </div>
 
-        {tab === 'shield' ? (
+        {activePool && !activePool.deployed && (
+          <div className="panel">
+            <div className="warning-box">
+              <strong>{selectedTier} MINA Pool Contract Not Deployed Yet:</strong>
+              <span>
+                Run <code>node build/src/deploy-100.js</code> on <code>pi-rubberduck</code> and restart <code>shielded-pool</code> to activate the 100 MINA vault.
+              </span>
+            </div>
+          </div>
+        )}
+
+        {activePool?.deployed && tab === 'shield' && (
           <div className="panel">
             <p className="hint">
-              Locks <strong>10 MINA</strong> into the shared zkApp vault and downloads a secret withdrawal note. Add an optional passphrase below to encrypt your note file at rest with AES-256-GCM.
+              Locks <strong>{selectedTier} MINA</strong> into the shared zkApp vault and downloads a secret withdrawal note. Add an optional passphrase below to encrypt your note file at rest with AES-256-GCM.
             </p>
 
-            {pool && pool.treeSynced === false && (
+            {activePool.treeSynced === false && (
               <div className="warning-box">
                 <strong>Merkle Ledger Sync Required ({crowdCount} on-chain deposits):</strong>
                 <span>
@@ -455,12 +527,12 @@ export default function App() {
             </div>
 
             <div className="summary-row">
-              <span>Vault Contract</span>
-              <code>{pool?.zkAppAddress || 'Loading...'}</code>
+              <span>{selectedTier} MINA Vault Contract</span>
+              <code>{activePool.zkAppAddress || 'Loading...'}</code>
             </div>
             <div className="summary-row">
               <span>Deposit Amount</span>
-              <strong>10.0 MINA + 0.1 MINA gas</strong>
+              <strong>{selectedTier}.0 MINA + 0.1 MINA gas</strong>
             </div>
 
             {!walletAddr ? (
@@ -470,18 +542,18 @@ export default function App() {
             ) : (
               <button
                 className="btn-action"
-                disabled={!circuitReady || busy || pool?.treeSynced === false}
+                disabled={!circuitReady || busy || activePool.treeSynced === false}
                 onClick={handleShield}
               >
                 {!circuitReady
-                  ? 'Loading ZK Circuit...'
-                  : pool?.treeSynced === false
+                  ? `Loading ${selectedTier} MINA ZK Circuit...`
+                  : activePool.treeSynced === false
                   ? 'Sync Deposit Note Above First'
                   : busy
                   ? 'Generating Proof on Pi 4...'
                   : notePassphrase.trim()
-                  ? 'Generate Encrypted Note & Shield 10 MINA'
-                  : 'Generate Secret & Shield 10 MINA'}
+                  ? `Generate Encrypted Note & Shield ${selectedTier} MINA`
+                  : `Generate Secret & Shield ${selectedTier} MINA`}
               </button>
             )}
 
@@ -513,15 +585,17 @@ export default function App() {
               </div>
             )}
           </div>
-        ) : (
+        )}
+
+        {activePool?.deployed && tab === 'unshield' && (
           <div className="panel">
             <p className="hint">
-              Proves Merkle membership and relays to a <strong>0 MINA</strong> fresh wallet. Use the persistent server stealth queue to randomize timing and wait for a larger anonymity crowd even after closing your browser.
+              Proves Merkle membership in the <strong>{selectedTier} MINA</strong> pool and relays to a <strong>0 MINA</strong> fresh wallet. Use the persistent server stealth queue to randomize timing and wait for a larger anonymity crowd even after closing your browser.
             </p>
 
             {crowdCount <= 1 && (
               <div className="warning-box">
-                <strong>Low Anonymity Set Warning ({crowdCount} deposit in pool):</strong>
+                <strong>Low Anonymity Set Warning ({crowdCount} deposit in {selectedTier} MINA pool):</strong>
                 <span>
                   Withdrawing while you are the sole depositor reveals timing correlation. Make additional deposits first or set <strong>Minimum Pool Crowd</strong> below to 3+.
                 </span>
@@ -538,7 +612,7 @@ export default function App() {
               </div>
               <textarea
                 rows={4}
-                placeholder="Paste contents of mina-shield-note-0.json here..."
+                placeholder="Paste contents of mina-shield-note-*.json here..."
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
               />
@@ -609,7 +683,7 @@ export default function App() {
             </div>
             <div className="summary-row">
               <span>Net Anonymous Payout</span>
-              <strong>8.8 MINA</strong>
+              <strong>{activePool.netPayout} MINA</strong>
             </div>
 
             <button
@@ -618,12 +692,12 @@ export default function App() {
               onClick={handleUnshield}
             >
               {!circuitReady
-                ? 'Loading ZK Circuit...'
+                ? `Loading ${selectedTier} MINA ZK Circuit...`
                 : busy
                 ? 'Processing on Pi 4...'
                 : delaySeconds > 0 || minCrowd > 1
-                ? 'Schedule Stealth Withdrawal on Pi 4'
-                : 'Prove & Relay Anonymous Withdrawal'}
+                ? `Schedule ${selectedTier} MINA Stealth Withdrawal`
+                : `Prove & Relay ${selectedTier} MINA Withdrawal`}
             </button>
 
             {withdrawStatus && <div className="status-box">{withdrawStatus}</div>}
@@ -647,8 +721,8 @@ export default function App() {
                 {pool.queue.map((job) => (
                   <div key={job.id} className="summary-row" style={{ marginTop: 8 }}>
                     <span>
-                      Note #{job.leafIndex} → {job.recipientAddress.slice(0, 8)}... (
-                      <strong>{job.status}</strong>
+                      [{job.tier || '10'} MINA] Note #{job.leafIndex} →{' '}
+                      {job.recipientAddress.slice(0, 8)}... (<strong>{job.status}</strong>
                       {job.status === 'queued'
                         ? ` · after ${new Date(job.executeAfter).toLocaleTimeString()} · ≥${job.minPoolDeposits} deposits`
                         : ''}

@@ -97,3 +97,80 @@ export class ShieldedPool extends SmartContract {
     this.emitEvent('withdrawal', nullifier);
   }
 }
+
+export class ShieldedPool100 extends SmartContract {
+  @state(Field) commitmentsRoot = State<Field>();
+  @state(Field) nullifiersRoot = State<Field>();
+  @state(Field) nextIndex = State<Field>();
+
+  events = {
+    deposit: Field,
+    withdrawal: Field,
+  };
+
+  init() {
+    super.init();
+    const emptyTree = new MerkleTree(TREE_HEIGHT);
+    const emptyMap = new MerkleMap();
+
+    this.commitmentsRoot.set(emptyTree.getRoot());
+    this.nullifiersRoot.set(emptyMap.getRoot());
+    this.nextIndex.set(Field(0));
+  }
+
+  @method async deposit(commitment: Field, witness: PoolMerkleWitness) {
+    const currentRoot = this.commitmentsRoot.getAndRequireEquals();
+    const index = this.nextIndex.getAndRequireEquals();
+
+    witness.calculateIndex().assertEquals(index);
+    witness.calculateRoot(Field(0)).assertEquals(currentRoot);
+
+    const sender = this.sender.getAndRequireSignature();
+    const payerUpdate = AccountUpdate.createSigned(sender);
+    payerUpdate.send({ to: this.address, amount: DENOMINATION });
+
+    const newRoot = witness.calculateRoot(commitment);
+    this.commitmentsRoot.set(newRoot);
+    this.nextIndex.set(index.add(1));
+
+    this.emitEvent('deposit', commitment);
+  }
+
+  @method async withdraw(
+    secret: Field,
+    nullifierSecret: Field,
+    commitmentWitness: PoolMerkleWitness,
+    nullifierWitness: MerkleMapWitness,
+    recipient: PublicKey,
+    relayer: PublicKey,
+    relayerFee: UInt64
+  ) {
+    const currentCommitmentsRoot = this.commitmentsRoot.getAndRequireEquals();
+    const currentNullifiersRoot = this.nullifiersRoot.getAndRequireEquals();
+
+    const commitment = Poseidon.hash([secret, nullifierSecret]);
+    commitmentWitness
+      .calculateRoot(commitment)
+      .assertEquals(currentCommitmentsRoot);
+
+    const nullifier = Poseidon.hash([nullifierSecret]);
+    const [nullifierRootBefore, key] = nullifierWitness.computeRootAndKey(
+      Field(0)
+    );
+    key.assertEquals(nullifier);
+    nullifierRootBefore.assertEquals(currentNullifiersRoot);
+
+    const [nullifierRootAfter] = nullifierWitness.computeRootAndKey(Field(1));
+    this.nullifiersRoot.set(nullifierRootAfter);
+
+    recipient.isEmpty().assertFalse();
+    relayer.isEmpty().assertFalse();
+    relayerFee.assertLessThanOrEqual(MAX_RELAYER_FEE);
+
+    const recipientAmount = DENOMINATION.sub(relayerFee);
+    this.send({ to: recipient, amount: recipientAmount });
+    this.send({ to: relayer, amount: relayerFee });
+
+    this.emitEvent('withdrawal', nullifier);
+  }
+}

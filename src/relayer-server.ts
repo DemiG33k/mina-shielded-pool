@@ -16,9 +16,12 @@ import {
 } from 'o1js';
 import {
   ShieldedPool,
+  ShieldedPool100,
   PoolMerkleWitness,
   TREE_HEIGHT,
 } from './ShieldedPool.js';
+
+type TierId = '10' | '100';
 
 const PORT = 5173;
 const DIST_DIR = path.resolve('ui/dist');
@@ -41,30 +44,38 @@ const RELAYER_FEE_NANOMINA = '1200000000';
 const LEDGER_FILE = 'pool-ledger.json';
 const QUEUE_FILE = 'withdrawal-queue.json';
 
-// Optional outbound HTTP/SOCKS proxy (e.g. PROXY_URL=http://127.0.0.1:8888)
+function log(msg: string) {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
 async function configureOutboundProxy() {
   const proxyUrl = process.env.PROXY_URL?.trim();
   if (!proxyUrl) return;
   try {
-    const undici: any = await import(["undici"][0]);
+    const undici: any = await import(['undici'][0]);
     if (undici?.ProxyAgent && undici?.setGlobalDispatcher) {
       undici.setGlobalDispatcher(new undici.ProxyAgent(proxyUrl));
       if (undici.fetch) (globalThis as any).fetch = undici.fetch;
-      log(`Outbound RPC traffic routed via proxy: ${proxyUrl.replace(/\/\/.*@/, "//***@")}`);
+      log(`Outbound RPC traffic routed via proxy: ${proxyUrl.replace(/\/\/.*@/, '//***@')}`);
     }
   } catch (err: any) {
     log(`Proxy setup skipped: ${err.message}`);
   }
 }
 
-interface LedgerData {
+interface SingleTierLedger {
   commitments: Record<string, string>;
   pending?: Record<string, string>;
   nullifiers: string[];
 }
 
+interface MultiTierLedger {
+  tiers: Record<TierId, SingleTierLedger>;
+}
+
 interface QueuedWithdrawal {
   id: string;
+  tier?: TierId;
   leafIndex: string;
   note?: any;
   recipientAddress: string;
@@ -76,22 +87,48 @@ interface QueuedWithdrawal {
   error?: string;
 }
 
-function loadLedger(): LedgerData {
-  try {
-    if (fs.existsSync(LEDGER_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(LEDGER_FILE, 'utf8'));
-      return {
-        commitments: parsed.commitments || {},
-        pending: parsed.pending || {},
-        nullifiers: parsed.nullifiers || [],
-      };
-    }
-  } catch {}
+function emptyTierLedger(): SingleTierLedger {
   return { commitments: {}, pending: {}, nullifiers: [] };
 }
 
-function saveLedger(data: LedgerData) {
-  fs.writeFileSync(LEDGER_FILE, JSON.stringify(data, null, 2));
+function loadAllLedgers(): MultiTierLedger {
+  try {
+    if (fs.existsSync(LEDGER_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LEDGER_FILE, 'utf8'));
+      if (parsed.tiers) {
+        return {
+          tiers: {
+            '10': { ...emptyTierLedger(), ...(parsed.tiers['10'] || {}) },
+            '100': { ...emptyTierLedger(), ...(parsed.tiers['100'] || {}) },
+          },
+        };
+      }
+      // Auto-migrate legacy single-tier ledger into tier "10"
+      const migrated: MultiTierLedger = {
+        tiers: {
+          '10': {
+            commitments: parsed.commitments || {},
+            pending: parsed.pending || {},
+            nullifiers: parsed.nullifiers || [],
+          },
+          '100': emptyTierLedger(),
+        },
+      };
+      fs.writeFileSync(LEDGER_FILE, JSON.stringify(migrated, null, 2));
+      return migrated;
+    }
+  } catch {}
+  return { tiers: { '10': emptyTierLedger(), '100': emptyTierLedger() } };
+}
+
+function loadTierLedger(tier: TierId): SingleTierLedger {
+  return loadAllLedgers().tiers[tier];
+}
+
+function saveTierLedger(tier: TierId, data: SingleTierLedger) {
+  const all = loadAllLedgers();
+  all.tiers[tier] = data;
+  fs.writeFileSync(LEDGER_FILE, JSON.stringify(all, null, 2));
 }
 
 function loadQueue(): QueuedWithdrawal[] {
@@ -114,18 +151,82 @@ const feePayerKeyData = JSON.parse(
 const relayerKey = PrivateKey.fromBase58(feePayerKeyData.privateKey);
 const relayerAddress = relayerKey.toPublicKey();
 
-const deployed = JSON.parse(fs.readFileSync('zkapp-v2.json', 'utf8'));
-const zkAppAddress = PublicKey.fromBase58(deployed.zkAppAddress);
-
 function setNetwork(rpcUrl = RPC_ENDPOINTS[0], archiveUrl = ARCHIVE_ENDPOINTS[0]) {
   Mina.setActiveInstance(Mina.Network({ mina: rpcUrl, archive: archiveUrl }));
 }
-
 setNetwork();
-const zkApp = new ShieldedPool(zkAppAddress);
 
-function log(msg: string) {
-  console.log(`[${new Date().toISOString()}] ${msg}`);
+interface TierRuntime {
+  tier: TierId;
+  label: string;
+  denomination: string;
+  netPayout: string;
+  deployed: boolean;
+  zkAppAddress: PublicKey | null;
+  zkApp: ShieldedPool | ShieldedPool100 | null;
+  circuitReady: boolean;
+  compileError: string;
+  poolBalance: string;
+  nextIndex: string;
+  commitments: string[];
+  nullifiers: string[];
+  treeSynced: boolean;
+  rpcError: string;
+}
+
+const deployed10 = JSON.parse(fs.readFileSync('zkapp-v2.json', 'utf8'));
+const addr10 = PublicKey.fromBase58(deployed10.zkAppAddress);
+
+const deployed100 = fs.existsSync('zkapp-100.json')
+  ? JSON.parse(fs.readFileSync('zkapp-100.json', 'utf8'))
+  : null;
+const addr100 = deployed100?.zkAppAddress
+  ? PublicKey.fromBase58(deployed100.zkAppAddress)
+  : null;
+
+const tiers: Record<TierId, TierRuntime> = {
+  '10': {
+    tier: '10',
+    label: '10 MINA',
+    denomination: '10000000000',
+    netPayout: '8.8',
+    deployed: true,
+    zkAppAddress: addr10,
+    zkApp: new ShieldedPool(addr10),
+    circuitReady: false,
+    compileError: '',
+    poolBalance: '0',
+    nextIndex: '0',
+    commitments: [],
+    nullifiers: [],
+    treeSynced: true,
+    rpcError: '',
+  },
+  '100': {
+    tier: '100',
+    label: '100 MINA',
+    denomination: '100000000000',
+    netPayout: '98.8',
+    deployed: Boolean(addr100),
+    zkAppAddress: addr100,
+    zkApp: addr100 ? new ShieldedPool100(addr100) : null,
+    circuitReady: false,
+    compileError: '',
+    poolBalance: '0',
+    nextIndex: '0',
+    commitments: [],
+    nullifiers: [],
+    treeSynced: true,
+    rpcError: addr100 ? '' : 'Not deployed yet — run npm run deploy:100 on Pi 4',
+  },
+};
+
+function resolveNoteTier(note: any, fallback?: string): TierId {
+  if (note?.tier === '100' || note?.tier === 100) return '100';
+  if (note?.tier === '10' || note?.tier === 10) return '10';
+  if (addr100 && note?.zkAppAddress === addr100.toBase58()) return '100';
+  if (fallback === '100') return '100';
+  return '10';
 }
 
 function withTimeout(promise: Promise<any>, ms: number, label: string): Promise<any> {
@@ -163,8 +264,6 @@ async function fetchAccountWithFallback(publicKey: PublicKey, label: string) {
   return lastRes || { error: { statusCode: 500, statusText: 'All RPC nodes unreachable' } };
 }
 
-let circuitReady = false;
-let compileError = '';
 let proverStatus = 'Idle';
 let proverBusy = false;
 
@@ -173,27 +272,36 @@ function setProverStatus(status: string) {
   log(status);
 }
 
-configureOutboundProxy();
-fs.mkdirSync('./cache', { recursive: true });
-setProverStatus('Loading ShieldedPool ZK circuit from ./cache...');
-ShieldedPool.compile({ cache: Cache.FileSystem('./cache') })
-  .then(() => {
-    circuitReady = true;
-    setProverStatus('Ready');
-  })
-  .catch((err) => {
-    compileError = err?.message || String(err);
-    setProverStatus(`Compile failed: ${compileError}`);
-  });
+async function initCircuits() {
+  await configureOutboundProxy();
+  try {
+    fs.mkdirSync('./cache', { recursive: true });
+    setProverStatus('Loading 10 MINA ZK circuit from ./cache...');
+    await ShieldedPool.compile({ cache: Cache.FileSystem('./cache') });
+    tiers['10'].circuitReady = true;
+    log('10 MINA circuit ready');
+  } catch (err: any) {
+    tiers['10'].compileError = err?.message || String(err);
+    log(`10 MINA compile failed: ${tiers['10'].compileError}`);
+  }
 
-let chainState = {
-  poolBalance: '0',
-  nextIndex: '0',
-  commitments: [] as string[],
-  nullifiers: [] as string[],
-  treeSynced: true,
-  rpcError: '',
-};
+  if (tiers['100'].deployed) {
+    try {
+      fs.mkdirSync('./cache-100', { recursive: true });
+      setProverStatus('Loading 100 MINA ZK circuit from ./cache-100...');
+      await ShieldedPool100.compile({ cache: Cache.FileSystem('./cache-100') });
+      tiers['100'].circuitReady = true;
+      log('100 MINA circuit ready');
+    } catch (err: any) {
+      tiers['100'].compileError = err?.message || String(err);
+      log(`100 MINA compile failed: ${tiers['100'].compileError}`);
+    }
+  }
+
+  setProverStatus('Ready');
+}
+
+initCircuits();
 
 function computeTreeRoot(commitments: string[], count: number): Field {
   const tree = new MerkleTree(TREE_HEIGHT);
@@ -203,19 +311,22 @@ function computeTreeRoot(commitments: string[], count: number): Field {
   return tree.getRoot();
 }
 
-async function syncChainState() {
+async function syncTierState(tierId: TierId): Promise<TierRuntime> {
+  const t = tiers[tierId];
+  if (!t.deployed || !t.zkAppAddress || !t.zkApp) return t;
+
   try {
-    const acct = await fetchAccountWithFallback(zkAppAddress, 'fetchAccount(zkApp)');
+    const acct = await fetchAccountWithFallback(t.zkAppAddress, `fetchAccount(zkApp-${tierId})`);
     if (acct.error || !acct.account) {
-      chainState.rpcError = 'zkApp not confirmed on Devnet yet';
-      return chainState;
+      t.rpcError = `${t.label} zkApp not confirmed on Devnet yet`;
+      return t;
     }
 
     const poolBalance = acct.account.balance.toString();
-    const nextIndex = zkApp.nextIndex.get().toString();
+    const nextIndex = t.zkApp.nextIndex.get().toString();
     const count = Number(nextIndex);
-    const onChainRoot = zkApp.commitmentsRoot.get();
-    const ledger = loadLedger();
+    const onChainRoot = t.zkApp.commitmentsRoot.get();
+    const ledger = loadTierLedger(tierId);
 
     let ledgerChanged = false;
     for (let i = 0; i < count; i++) {
@@ -241,7 +352,7 @@ async function syncChainState() {
       for (const archiveUrl of ARCHIVE_ENDPOINTS) {
         try {
           setNetwork(RPC_ENDPOINTS[0], archiveUrl);
-          const rawEvents = await withTimeout(zkApp.fetchEvents(), 12000, 'fetchEvents');
+          const rawEvents = await withTimeout(t.zkApp.fetchEvents(), 12000, `fetchEvents(${tierId})`);
           rawEvents.sort((a: any, b: any) => Number(a.blockHeight) - Number(b.blockHeight));
           const archiveCommitments: string[] = [];
           for (const ev of rawEvents) {
@@ -263,34 +374,42 @@ async function syncChainState() {
       }
     }
 
-    if (ledgerChanged) saveLedger(ledger);
+    if (ledgerChanged) saveTierLedger(tierId, ledger);
     const mergedNullifiers = Array.from(new Set([...archiveNullifiers, ...ledger.nullifiers]));
 
-    chainState = {
-      poolBalance,
-      nextIndex,
-      commitments: localCommitments,
-      nullifiers: mergedNullifiers,
-      treeSynced,
-      rpcError: treeSynced
-        ? ''
-        : 'Local ledger missing an earlier deposit commitment — upload note JSON to sync.',
-    };
+    t.poolBalance = poolBalance;
+    t.nextIndex = nextIndex;
+    t.commitments = localCommitments;
+    t.nullifiers = mergedNullifiers;
+    t.treeSynced = treeSynced;
+    t.rpcError = treeSynced
+      ? ''
+      : `Local ${t.label} ledger missing an earlier deposit — upload note JSON to sync.`;
   } catch (err: any) {
-    chainState.rpcError = err?.message || 'RPC sync pending';
+    t.rpcError = err?.message || 'RPC sync pending';
   }
-  return chainState;
+  return t;
 }
 
-async function prepareWithdrawal(note: any, recipientAddress: string) {
+async function syncAllTiers() {
+  await syncTierState('10');
+  if (tiers['100'].deployed) await syncTierState('100');
+}
+
+async function prepareWithdrawal(note: any, recipientAddress: string, tierId: TierId) {
+  const t = tiers[tierId];
+  if (!t.deployed || !t.zkApp || !t.zkAppAddress) {
+    throw new Error(`${t.label} pool contract is not deployed yet.`);
+  }
+
   const recipient = PublicKey.fromBase58(recipientAddress);
-  const { commitments, nullifiers, nextIndex } = await syncChainState();
-  const onChainCount = Number(nextIndex);
+  const synced = await syncTierState(tierId);
+  const onChainCount = Number(synced.nextIndex);
   const leafIdxNum = Number(note.leafIndex);
 
   if (onChainCount === 0 || leafIdxNum >= onChainCount) {
     throw new Error(
-      `Deposit #${leafIdxNum} not confirmed on Devnet yet (on-chain count: ${onChainCount}). Wait ~3 mins.`
+      `${t.label} Deposit #${leafIdxNum} not confirmed on Devnet yet (on-chain count: ${onChainCount}). Wait ~3 mins.`
     );
   }
 
@@ -304,31 +423,32 @@ async function prepareWithdrawal(note: any, recipientAddress: string) {
 
   const tree = new MerkleTree(TREE_HEIGHT);
   for (let i = 0; i < onChainCount; i++) {
-    if (commitments[i]) tree.setLeaf(BigInt(i), Field(commitments[i]));
+    if (synced.commitments[i]) tree.setLeaf(BigInt(i), Field(synced.commitments[i]));
   }
   tree.setLeaf(BigInt(leafIdxNum), computedCommitment);
 
-  if (!tree.getRoot().equals(zkApp.commitmentsRoot.get()).toBoolean()) {
-    throw new Error('Local Merkle root mismatch — import earlier deposit note JSONs first.');
+  if (!tree.getRoot().equals(t.zkApp.commitmentsRoot.get()).toBoolean()) {
+    throw new Error(`Local ${t.label} Merkle root mismatch — import earlier deposit note JSONs first.`);
   }
 
-  const ledger = loadLedger();
+  const ledger = loadTierLedger(tierId);
   ledger.commitments[String(leafIdxNum)] = computedCommitment.toString();
-  saveLedger(ledger);
+  saveTierLedger(tierId, ledger);
 
   const nullifierMap = new MerkleMap();
-  nullifiers.forEach((n) => nullifierMap.set(Field(n), Field(1)));
+  synced.nullifiers.forEach((n) => nullifierMap.set(Field(n), Field(1)));
 
   const nullifier = Poseidon.hash([nullifierSecret]);
   const membershipWitness = new PoolMerkleWitness(tree.getWitness(BigInt(leafIdxNum)));
   const nullifierWitness = nullifierMap.getWitness(nullifier);
 
   const [expectedNullifierRoot] = nullifierWitness.computeRootAndKey(Field(0));
-  if (!expectedNullifierRoot.equals(zkApp.nullifiersRoot.get()).toBoolean()) {
+  if (!expectedNullifierRoot.equals(t.zkApp.nullifiersRoot.get()).toBoolean()) {
     throw new Error('This withdrawal note has already been spent!');
   }
 
   return {
+    tierRuntime: t,
     recipient,
     isNewRecipient,
     secret,
@@ -339,23 +459,30 @@ async function prepareWithdrawal(note: any, recipientAddress: string) {
   };
 }
 
-async function executeRelayedWithdrawal(note: any, recipientAddress: string): Promise<string> {
-  if (!circuitReady) throw new Error('ZK circuit still compiling on server.');
+async function executeRelayedWithdrawal(
+  note: any,
+  recipientAddress: string,
+  tierId: TierId
+): Promise<string> {
+  const t = tiers[tierId];
+  if (!t.circuitReady || !t.zkApp) {
+    throw new Error(`${t.label} ZK circuit is still compiling on server.`);
+  }
   if (proverBusy) throw new Error('Prover is busy with another proof — retry in 60s.');
 
   proverBusy = true;
   try {
-    setProverStatus('Step 1/4: Syncing pool state & validating note...');
-    const prep = await prepareWithdrawal(note, recipientAddress);
+    setProverStatus(`Step 1/4 (${t.label}): Syncing pool state & validating note...`);
+    const prep = await prepareWithdrawal(note, recipientAddress, tierId);
 
-    setProverStatus('Step 2/4: Constructing zero-knowledge withdrawal circuit...');
+    setProverStatus(`Step 2/4 (${t.label}): Constructing ZK withdrawal circuit...`);
     const tx = await Mina.transaction(
       { sender: relayerAddress, fee: 100000000 },
       async () => {
         if (prep.isNewRecipient) {
           AccountUpdate.fundNewAccount(relayerAddress);
         }
-        await zkApp.withdraw(
+        await t.zkApp!.withdraw(
           prep.secret,
           prep.nullifierSecret,
           prep.membershipWitness,
@@ -367,11 +494,11 @@ async function executeRelayedWithdrawal(note: any, recipientAddress: string): Pr
       }
     );
 
-    setProverStatus('Step 3/4: Generating Pickles ZK withdrawal proof on Pi 4 (~60-90s)...');
+    setProverStatus(`Step 3/4 (${t.label}): Generating Pickles ZK proof on Pi 4 (~60-90s)...`);
     await tx.prove();
     tx.sign([relayerKey]);
 
-    setProverStatus('Step 4/4: Broadcasting relayed transaction to Devnet...');
+    setProverStatus(`Step 4/4 (${t.label}): Broadcasting relayed transaction to Devnet...`);
     let txHash = '';
     const rpcErrors: string[] = [];
 
@@ -381,7 +508,7 @@ async function executeRelayedWithdrawal(note: any, recipientAddress: string): Pr
         const sentTx: any = await withTimeout(tx.send(), 45000, `tx.send(${rpcUrl})`);
         if (sentTx?.hash) {
           txHash = sentTx.hash;
-          log(`Anonymous withdrawal broadcast succeeded: ${txHash}`);
+          log(`Anonymous ${t.label} withdrawal broadcast succeeded: ${txHash}`);
           break;
         }
         if (sentTx?.errors?.length) {
@@ -396,10 +523,10 @@ async function executeRelayedWithdrawal(note: any, recipientAddress: string): Pr
       throw new Error(`Devnet broadcast failed -> ${rpcErrors.join(' | ')}`);
     }
 
-    const ledger = loadLedger();
+    const ledger = loadTierLedger(tierId);
     if (!ledger.nullifiers.includes(prep.nullifier.toString())) {
       ledger.nullifiers.push(prep.nullifier.toString());
-      saveLedger(ledger);
+      saveTierLedger(tierId, ledger);
     }
 
     return txHash;
@@ -409,26 +536,25 @@ async function executeRelayedWithdrawal(note: any, recipientAddress: string): Pr
   }
 }
 
-// Background stealth queue processor
 async function processWithdrawalQueue() {
-  if (!circuitReady || proverBusy) return;
+  if (proverBusy) return;
   const queue = loadQueue();
   const now = Date.now();
-  const currentDeposits = Number(chainState.nextIndex || 0);
 
-  const nextJob = queue.find(
-    (j) =>
-      j.status === 'queued' &&
-      now >= j.executeAfter &&
-      currentDeposits >= j.minPoolDeposits
-  );
+  const nextJob = queue.find((j) => {
+    if (j.status !== 'queued' || now < j.executeAfter) return false;
+    const tierId = j.tier || resolveNoteTier(j.note);
+    const t = tiers[tierId];
+    return t.circuitReady && Number(t.nextIndex || 0) >= j.minPoolDeposits;
+  });
   if (!nextJob || !nextJob.note) return;
 
+  const tierId = nextJob.tier || resolveNoteTier(nextJob.note);
   nextJob.status = 'proving';
   saveQueue(queue);
 
   try {
-    const hash = await executeRelayedWithdrawal(nextJob.note, nextJob.recipientAddress);
+    const hash = await executeRelayedWithdrawal(nextJob.note, nextJob.recipientAddress, tierId);
     const updated = loadQueue().map((item) =>
       item.id === nextJob.id
         ? { ...item, status: 'completed' as const, txHash: hash, note: undefined }
@@ -445,8 +571,8 @@ async function processWithdrawalQueue() {
   }
 }
 
-syncChainState();
-setInterval(syncChainState, 60000);
+syncAllTiers();
+setInterval(syncAllTiers, 60000);
 setInterval(processWithdrawalQueue, 10000);
 
 function readBody(req: http.IncomingMessage): Promise<string> {
@@ -479,6 +605,24 @@ function serveStatic(reqUrl: string, res: http.ServerResponse) {
   fs.createReadStream(filePath).pipe(res);
 }
 
+function serializeTier(t: TierRuntime) {
+  return {
+    tier: t.tier,
+    label: t.label,
+    denomination: t.denomination,
+    relayerFee: RELAYER_FEE_NANOMINA,
+    netPayout: t.netPayout,
+    deployed: t.deployed,
+    circuitReady: t.circuitReady,
+    compileError: t.compileError,
+    zkAppAddress: t.zkAppAddress ? t.zkAppAddress.toBase58() : '',
+    poolBalance: t.poolBalance,
+    nextIndex: t.nextIndex,
+    treeSynced: t.treeSynced,
+    rpcError: t.rpcError,
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return sendJson(res, 200, { ok: true });
   const url = new URL(req.url || '/', `http://localhost:${PORT}`);
@@ -489,46 +633,45 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/info' && req.method === 'GET') {
-      const sanitizedQueue = loadQueue().map(({ note: _n, ...rest }) => rest);
+      const sanitizedQueue = loadQueue().map(({ note: _n, ...rest }) => ({
+        ...rest,
+        tier: rest.tier || '10',
+      }));
       return sendJson(res, 200, {
-        circuitReady,
-        compileError,
         proverStatus,
         proverBusy,
         proxyActive: Boolean(process.env.PROXY_URL),
-        treeSynced: chainState.treeSynced,
-        rpcError: chainState.rpcError,
-        zkAppAddress: zkAppAddress.toBase58(),
         relayerAddress: relayerAddress.toBase58(),
-        denomination: '10000000000',
-        relayerFee: RELAYER_FEE_NANOMINA,
-        poolBalance: chainState.poolBalance,
-        nextIndex: chainState.nextIndex,
+        tiers: {
+          '10': serializeTier(tiers['10']),
+          '100': serializeTier(tiers['100']),
+        },
         queue: sanitizedQueue,
       });
     }
 
     if (url.pathname === '/api/import-note' && req.method === 'POST') {
-      const { note } = JSON.parse(await readBody(req));
+      const { note, tier } = JSON.parse(await readBody(req));
       if (!note || note.leafIndex === undefined || !note.secret || !note.nullifierSecret) {
         return sendJson(res, 400, { error: 'Invalid note JSON format.' });
       }
+      const tierId = resolveNoteTier(note, tier);
       const commitment = Poseidon.hash([
         Field(note.secret),
         Field(note.nullifierSecret),
       ]).toString();
 
-      const ledger = loadLedger();
+      const ledger = loadTierLedger(tierId);
       ledger.commitments[String(note.leafIndex)] = commitment;
-      saveLedger(ledger);
+      saveTierLedger(tierId, ledger);
 
-      const synced = await syncChainState();
+      const synced = await syncTierState(tierId);
       if (!synced.treeSynced) {
         return sendJson(res, 400, {
-          error: 'Note saved, but on-chain Merkle root still requires additional deposit notes.',
+          error: `Note saved for ${synced.label}, but on-chain Merkle root still requires additional deposit notes.`,
         });
       }
-      return sendJson(res, 200, { ok: true, treeSynced: true });
+      return sendJson(res, 200, { ok: true, tier: tierId, treeSynced: true });
     }
 
     if (url.pathname === '/api/check-account' && req.method === 'GET') {
@@ -551,54 +694,64 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/build-deposit' && req.method === 'POST') {
-      if (!circuitReady) return sendJson(res, 503, { error: 'ZK circuit still compiling.' });
+      const { depositorAddress, tier } = JSON.parse(await readBody(req));
+      const tierId: TierId = tier === '100' ? '100' : '10';
+      const t = tiers[tierId];
+
+      if (!t.deployed || !t.zkApp || !t.zkAppAddress) {
+        return sendJson(res, 400, { error: `${t.label} pool is not deployed yet.` });
+      }
+      if (!t.circuitReady) {
+        return sendJson(res, 503, { error: `${t.label} ZK circuit still compiling.` });
+      }
       if (proverBusy) return sendJson(res, 429, { error: 'Prover busy — retry in 60s.' });
 
-      const { depositorAddress } = JSON.parse(await readBody(req));
       const depositor = PublicKey.fromBase58(depositorAddress);
 
       proverBusy = true;
       try {
-        setProverStatus('Step 1/3: Fetching pool & depositor accounts...');
-        const { commitments, nextIndex, treeSynced } = await syncChainState();
-        if (!treeSynced) {
-          throw new Error('Local Merkle tree missing an earlier deposit. Import earlier note JSON first.');
+        setProverStatus(`Step 1/3 (${t.label}): Fetching pool & depositor accounts...`);
+        const synced = await syncTierState(tierId);
+        if (!synced.treeSynced) {
+          throw new Error(`Local ${t.label} Merkle tree missing an earlier deposit. Import note JSON first.`);
         }
 
         const depAcct = await fetchAccountWithFallback(depositor, 'fetchAccount(depositor)');
         if (depAcct.error) throw new Error('Depositor wallet not found on Devnet.');
 
-        setProverStatus('Step 2/3: Building Merkle witness & deposit transaction...');
+        setProverStatus(`Step 2/3 (${t.label}): Building Merkle witness & deposit tx...`);
         const tree = new MerkleTree(TREE_HEIGHT);
-        for (let i = 0; i < Number(nextIndex); i++) {
-          if (commitments[i]) tree.setLeaf(BigInt(i), Field(commitments[i]));
+        for (let i = 0; i < Number(synced.nextIndex); i++) {
+          if (synced.commitments[i]) tree.setLeaf(BigInt(i), Field(synced.commitments[i]));
         }
 
-        const leafIndex = BigInt(nextIndex);
+        const leafIndex = BigInt(synced.nextIndex);
         const secret = Field.random();
         const nullifierSecret = Field.random();
         const commitment = Poseidon.hash([secret, nullifierSecret]);
         const witness = new PoolMerkleWitness(tree.getWitness(leafIndex));
 
-        const ledger = loadLedger();
+        const ledger = loadTierLedger(tierId);
         ledger.pending = ledger.pending || {};
         ledger.pending[leafIndex.toString()] = commitment.toString();
-        saveLedger(ledger);
+        saveTierLedger(tierId, ledger);
 
         const tx = await Mina.transaction(
           { sender: depositor, fee: 100000000 },
           async () => {
-            await zkApp.deposit(commitment, witness);
+            await t.zkApp!.deposit(commitment, witness);
           }
         );
 
-        setProverStatus('Step 3/3: Generating Pickles ZK deposit proof on Pi 4 (~60-90s)...');
+        setProverStatus(`Step 3/3 (${t.label}): Generating Pickles ZK deposit proof on Pi 4 (~60-90s)...`);
         await tx.prove();
 
         return sendJson(res, 200, {
           txJson: tx.toJSON(),
           note: {
-            zkAppAddress: zkAppAddress.toBase58(),
+            tier: tierId,
+            denomination: t.denomination,
+            zkAppAddress: t.zkAppAddress.toBase58(),
             leafIndex: leafIndex.toString(),
             secret: secret.toString(),
             nullifierSecret: nullifierSecret.toString(),
@@ -612,20 +765,19 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Immediate anonymous withdrawal
     if (url.pathname === '/api/relay-withdraw' && req.method === 'POST') {
-      const { note, recipientAddress } = JSON.parse(await readBody(req));
-      const hash = await executeRelayedWithdrawal(note, recipientAddress);
-      return sendJson(res, 200, { hash });
+      const { note, recipientAddress, tier } = JSON.parse(await readBody(req));
+      const tierId = resolveNoteTier(note, tier);
+      const hash = await executeRelayedWithdrawal(note, recipientAddress, tierId);
+      return sendJson(res, 200, { hash, tier: tierId });
     }
 
-    // Persistent server-side delayed withdrawal queue
     if (url.pathname === '/api/queue-withdraw' && req.method === 'POST') {
-      const { note, recipientAddress, maxDelaySeconds, minPoolDeposits } = JSON.parse(
+      const { note, recipientAddress, maxDelaySeconds, minPoolDeposits, tier } = JSON.parse(
         await readBody(req)
       );
-      // Validate cryptographic note & unspent status upfront before queuing
-      await prepareWithdrawal(note, recipientAddress);
+      const tierId = resolveNoteTier(note, tier);
+      await prepareWithdrawal(note, recipientAddress, tierId);
 
       const minWaitMs = 15_000;
       const maxWaitMs = Math.max(minWaitMs, Number(maxDelaySeconds || 60) * 1000);
@@ -633,6 +785,7 @@ const server = http.createServer(async (req, res) => {
 
       const job: QueuedWithdrawal = {
         id: `wd-${Date.now().toString(36)}`,
+        tier: tierId,
         leafIndex: String(note.leafIndex),
         note,
         recipientAddress: recipientAddress.trim(),
@@ -642,12 +795,15 @@ const server = http.createServer(async (req, res) => {
         createdAt: new Date().toISOString(),
       };
 
-      const queue = loadQueue().filter((q) => q.leafIndex !== job.leafIndex || q.status === 'completed');
+      const queue = loadQueue().filter(
+        (q) => !((q.tier || '10') === tierId && q.leafIndex === job.leafIndex && q.status !== 'completed')
+      );
       queue.push(job);
       saveQueue(queue);
 
       return sendJson(res, 200, {
         id: job.id,
+        tier: tierId,
         executeAfter: job.executeAfter,
         minPoolDeposits: job.minPoolDeposits,
       });
@@ -668,5 +824,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  log(`Mina Shielded Pool (UI + Stealth Relayer) listening on http://0.0.0.0:${PORT}`);
+  log(`Mina Shielded Pool (10 & 100 MINA Multi-Tier Relayer) listening on http://0.0.0.0:${PORT}`);
 });

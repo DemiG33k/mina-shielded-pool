@@ -266,3 +266,33 @@ input, textarea, select {
   overflow-x: auto;
   color: #10b981;
 }
+
+.tier-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.tier-pills {
+  display: flex;
+  gap: 8px;
+}
+.tier-pill {
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: transparent;
+  color: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tier-pill.active {
+  background: #6ee7b7;
+  color: #06281e;
+  border-color: #6ee7b7;
+}

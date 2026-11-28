@@ -12,3 +12,4 @@ ui/dist/
 cache/
 *.log
 .DS_Store
+cache-100/
