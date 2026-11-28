@@ -1,10 +1,24 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ChangeEvent } from 'react';
 import './App.css';
+
+interface QueuedJob {
+  id: string;
+  leafIndex: string;
+  recipientAddress: string;
+  executeAfter: number;
+  minPoolDeposits: number;
+  status: 'queued' | 'proving' | 'completed' | 'failed';
+  createdAt: string;
+  txHash?: string;
+  error?: string;
+}
 
 interface PoolInfo {
   circuitReady: boolean;
   compileError?: string;
   proverStatus?: string;
+  proverBusy?: boolean;
+  proxyActive?: boolean;
   treeSynced?: boolean;
   rpcError?: string;
   zkAppAddress: string;
@@ -13,28 +27,96 @@ interface PoolInfo {
   relayerFee: string;
   poolBalance: string;
   nextIndex: string;
+  queue?: QueuedJob[];
+}
+
+function bytesToB64(bytes: Uint8Array): string {
+  let bin = '';
+  bytes.forEach((b) => (bin += String.fromCharCode(b)));
+  return btoa(bin);
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function deriveAesKey(passphrase: string, salt: Uint8Array): Promise<CryptoKey> {
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(passphrase),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: salt as BufferSource, iterations: 120000, hash: 'SHA-256' },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function encryptNote(noteObj: any, passphrase: string) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveAesKey(passphrase, salt);
+  const plaintext = new TextEncoder().encode(JSON.stringify(noteObj));
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource },
+    key,
+    plaintext
+  );
+  return {
+    encrypted: true,
+    cipher: 'AES-256-GCM',
+    leafIndex: noteObj.leafIndex,
+    zkAppAddress: noteObj.zkAppAddress,
+    salt: bytesToB64(salt),
+    iv: bytesToB64(iv),
+    ciphertext: bytesToB64(new Uint8Array(cipherBuf)),
+  };
+}
+
+async function decryptNote(encObj: any, passphrase: string) {
+  const salt = b64ToBytes(encObj.salt);
+  const iv = b64ToBytes(encObj.iv);
+  const ciphertext = b64ToBytes(encObj.ciphertext);
+  const key = await deriveAesKey(passphrase, salt);
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource },
+    key,
+    ciphertext as BufferSource
+  );
+  return JSON.parse(new TextDecoder().decode(plainBuf));
 }
 
 export default function App() {
-  const [pool, setPool] = useState(null as PoolInfo | null);
+  const [pool, setPool] = useState<PoolInfo | null>(null);
   const [walletAddr, setWalletAddr] = useState('');
   const [walletBalance, setWalletBalance] = useState('');
-  const [tab, setTab] = useState('shield');
+  const [tab, setTab] = useState<'shield' | 'unshield'>('shield');
   const [busy, setBusy] = useState(false);
 
-  // Shield state
+  const [syncMsg, setSyncMsg] = useState('');
+  const [notePassphrase, setNotePassphrase] = useState('');
   const [depositStatus, setDepositStatus] = useState('');
   const [lastNoteJson, setLastNoteJson] = useState('');
   const [depositTxHash, setDepositTxHash] = useState('');
 
-  // Unshield state
   const [noteInput, setNoteInput] = useState('');
+  const [unlockPassphrase, setUnlockPassphrase] = useState('');
   const [recipientAddr, setRecipientAddr] = useState('');
-  const [generatedWallet, setGeneratedWallet] = useState(
-    null as { publicKey: string; privateKey: string } | null
-  );
+  const [generatedWallet, setGeneratedWallet] = useState<{
+    publicKey: string;
+    privateKey: string;
+  } | null>(null);
   const [delaySeconds, setDelaySeconds] = useState(0);
-  const [countdown, setCountdown] = useState(0);
+  const [minCrowd, setMinCrowd] = useState(1);
   const [withdrawStatus, setWithdrawStatus] = useState('');
   const [withdrawTxHash, setWithdrawTxHash] = useState('');
 
@@ -49,9 +131,7 @@ export default function App() {
           else setWithdrawStatus(data.proverStatus);
         }
       }
-    } catch {
-      // ignore transient poll error
-    }
+    } catch {}
   }
 
   async function refreshWalletBalance(addr: string) {
@@ -84,35 +164,53 @@ export default function App() {
     }
   }
 
-  function downloadNoteFile(noteObj: any) {
-    const jsonStr = JSON.stringify(noteObj, null, 2);
+  async function downloadNoteFile(noteObj: any) {
+    const useEncryption = notePassphrase.trim().length > 0;
+    const payload = useEncryption
+      ? await encryptNote(noteObj, notePassphrase.trim())
+      : noteObj;
+    const jsonStr = JSON.stringify(payload, null, 2);
     setLastNoteJson(jsonStr);
+
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `mina-shield-note-${noteObj.leafIndex}.json`;
+    a.download = useEncryption
+      ? `mina-shield-note-${noteObj.leafIndex}.enc.json`
+      : `mina-shield-note-${noteObj.leafIndex}.json`;
     a.click();
     URL.revokeObjectURL(url);
   }
 
-  async function handleImportSyncNote(e: any) {
-    const file = e.target?.files?.[0];
-    if (!file) return;
-    const text = await file.text();
+  async function handleImportSyncNote(e: ChangeEvent<HTMLInputElement>) {
+    const files = e.target?.files;
+    if (!files || files.length === 0) return;
+    setSyncMsg('Verifying note file against on-chain Merkle root...');
     try {
-      const parsed = JSON.parse(text);
-      const res = await fetch('/api/import-note', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ note: parsed }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Import failed');
-      setDepositStatus('Merkle tree synced with on-chain root! Ready to deposit.');
+      for (let i = 0; i < files.length; i++) {
+        const text = await files[i].text();
+        let parsed = JSON.parse(text);
+        if (parsed.encrypted) {
+          if (!notePassphrase.trim()) {
+            throw new Error('Enter your note passphrase below before importing an encrypted note.');
+          }
+          parsed = await decryptNote(parsed, notePassphrase.trim());
+        }
+        const res = await fetch('/api/import-note', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note: parsed }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Import failed');
+      }
+      setSyncMsg('Synced! Merkle root matches on-chain.');
       await refreshPool();
     } catch (err: any) {
-      setDepositStatus(`Sync error: ${err.message}`);
+      setSyncMsg(`Sync failed: ${err.message}`);
+    } finally {
+      e.target.value = '';
     }
   }
 
@@ -130,7 +228,7 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to build deposit');
 
-      downloadNoteFile(data.note);
+      await downloadNoteFile(data.note);
       setDepositStatus('Secret note downloaded! Approve the 10 MINA transaction in Auro Wallet...');
 
       const mina = (window as any).mina;
@@ -161,7 +259,7 @@ export default function App() {
     setRecipientAddr(w.publicKey);
   }
 
-  function handleFileUpload(e: any) {
+  function handleFileUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target?.files?.[0];
     if (!file) return;
     const reader = new FileReader();
@@ -174,19 +272,47 @@ export default function App() {
     setWithdrawTxHash('');
     setBusy(true);
     try {
-      const parsedNote = JSON.parse(noteInput);
+      let parsedNote = JSON.parse(noteInput);
+      if (parsedNote.encrypted) {
+        if (!unlockPassphrase.trim()) {
+          throw new Error('This note is encrypted — enter its passphrase to unlock it in memory.');
+        }
+        try {
+          parsedNote = await decryptNote(parsedNote, unlockPassphrase.trim());
+        } catch {
+          throw new Error('Wrong passphrase — unable to decrypt withdrawal note.');
+        }
+      }
+
       if (!recipientAddr.startsWith('B62')) {
         throw new Error('Enter a valid Mina B62q... recipient address.');
       }
 
-      if (delaySeconds > 0) {
-        const wait = Math.max(10, Math.floor(Math.random() * delaySeconds));
-        for (let s = wait; s > 0; s--) {
-          setCountdown(s);
-          setWithdrawStatus(`Privacy timer active: waiting ${s}s to break block timing link...`);
-          await new Promise((r) => setTimeout(r, 1000));
-        }
-        setCountdown(0);
+      if (delaySeconds > 0 || minCrowd > 1) {
+        setWithdrawStatus('Validating note & scheduling in persistent Pi 4 stealth queue...');
+        const qRes = await fetch('/api/queue-withdraw', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            note: parsedNote,
+            recipientAddress: recipientAddr.trim(),
+            maxDelaySeconds: delaySeconds,
+            minPoolDeposits: minCrowd,
+          }),
+        });
+        const qData = await qRes.json();
+        if (!qRes.ok) throw new Error(qData.error || 'Failed to schedule withdrawal');
+
+        setNoteInput('');
+        setUnlockPassphrase('');
+        setGeneratedWallet(null);
+        setWithdrawStatus(
+          `Scheduled in server stealth queue (executes after ${new Date(
+            qData.executeAfter
+          ).toLocaleTimeString()} once pool has ≥ ${qData.minPoolDeposits} deposits). You can safely close this tab!`
+        );
+        await refreshPool();
+        return;
       }
 
       setWithdrawStatus('Step 1/4: Connecting to pi-rubberduck prover...');
@@ -201,21 +327,43 @@ export default function App() {
       const relayData = await relayRes.json();
       if (!relayRes.ok) throw new Error(relayData.error || 'Relayer rejected withdrawal');
 
+      setNoteInput('');
+      setUnlockPassphrase('');
+      setGeneratedWallet(null);
       setWithdrawTxHash(relayData.hash);
-      setWithdrawStatus('Anonymous withdrawal relayed! Your old wallet never touched this transaction.');
+      setWithdrawStatus('Anonymous withdrawal relayed & local note wiped from browser memory!');
       setTimeout(refreshPool, 10000);
     } catch (err: any) {
-      setCountdown(0);
       setWithdrawStatus(`Withdrawal failed: ${err.message}`);
     } finally {
       setBusy(false);
     }
   }
 
+  async function handleCancelQueue(id: string) {
+    await fetch('/api/cancel-queue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    await refreshPool();
+  }
+
   const circuitReady = Boolean(pool?.circuitReady);
   const crowdCount = Number(pool?.nextIndex || 0);
   const crowdLabel =
-    crowdCount >= 10 ? 'Strong Crowd' : crowdCount >= 3 ? 'Moderate Crowd' : 'Low Crowd (Testing)';
+    crowdCount >= 10
+      ? 'Strong Crowd'
+      : crowdCount >= 3
+      ? 'Moderate Crowd'
+      : '1-of-1 Low Crowd (Wait for More Deposits)';
+  const parsedPreview = (() => {
+    try {
+      return JSON.parse(noteInput);
+    } catch {
+      return null;
+    }
+  })();
 
   return (
     <div className="app-shell">
@@ -224,7 +372,7 @@ export default function App() {
           <span className="dot" />
           <div>
             <h1>MINA SHIELDED POOL</h1>
-            <p>Zero-Knowledge Commitment–Nullifier Vault · Devnet</p>
+            <p>Zero-Knowledge Commitment–Nullifier Vault · Stealth Relayer</p>
           </div>
         </div>
 
@@ -254,9 +402,9 @@ export default function App() {
           <span className={`badge ${crowdCount >= 3 ? 'good' : 'warn'}`}>{crowdLabel}</span>
         </div>
         <div className="stat-card">
-          <label>ZK Prover Engine</label>
-          <strong>{circuitReady ? 'Ready' : 'Compiling...'}</strong>
-          <span>pi-rubberduck Native Prover</span>
+          <label>ZK Prover & Privacy</label>
+          <strong>{circuitReady ? 'Ready' : 'Loading...'}</strong>
+          <span>{pool?.proxyActive ? 'Proxy Active · Pi 4 Prover' : 'Pi 4 Native Prover'}</span>
         </div>
       </section>
 
@@ -272,29 +420,39 @@ export default function App() {
             className={tab === 'unshield' ? 'tab active' : 'tab'}
             onClick={() => setTab('unshield')}
           >
-            2. Unshield (Anonymous Withdraw)
+            2. Unshield (Stealth Withdraw)
           </button>
         </div>
 
         {tab === 'shield' ? (
           <div className="panel">
             <p className="hint">
-              Locks <strong>10 MINA</strong> into the shared zkApp vault and downloads a secret withdrawal note. Keep that JSON file safe—it is the only key that can unlock your funds later.
+              Locks <strong>10 MINA</strong> into the shared zkApp vault and downloads a secret withdrawal note. Add an optional passphrase below to encrypt your note file at rest with AES-256-GCM.
             </p>
 
             {pool && pool.treeSynced === false && (
               <div className="warning-box">
-                <strong>Merkle Ledger Sync Required:</strong>
+                <strong>Merkle Ledger Sync Required ({crowdCount} on-chain deposits):</strong>
                 <span>
-                  Devnet archive is offline and Deposit #0 is not in local cache yet. Upload{' '}
-                  <code>mina-shield-note-0.json</code> once to sync:
+                  Select your existing <code>mina-shield-note-*.json</code> file(s) to sync the local Merkle tree:
                 </span>
                 <label className="file-btn" style={{ alignSelf: 'flex-start' }}>
-                  Upload mina-shield-note-0.json
-                  <input type="file" accept=".json" onChange={handleImportSyncNote} hidden />
+                  Select Note JSON File(s)
+                  <input type="file" accept=".json" multiple onChange={handleImportSyncNote} hidden />
                 </label>
+                {syncMsg && <span>{syncMsg}</span>}
               </div>
             )}
+
+            <div className="field-group">
+              <label>Optional Note Encryption Passphrase (AES-256-GCM)</label>
+              <input
+                type="password"
+                placeholder="Leave blank for standard JSON, or enter a password to encrypt file..."
+                value={notePassphrase}
+                onChange={(e) => setNotePassphrase(e.target.value)}
+              />
+            </div>
 
             <div className="summary-row">
               <span>Vault Contract</span>
@@ -305,21 +463,27 @@ export default function App() {
               <strong>10.0 MINA + 0.1 MINA gas</strong>
             </div>
 
-            <button
-              className="btn-action"
-              disabled={!walletAddr || !circuitReady || busy || pool?.treeSynced === false}
-              onClick={handleShield}
-            >
-              {!walletAddr
-                ? 'Connect Auro Wallet First'
-                : !circuitReady
-                ? 'Loading ZK Circuit...'
-                : pool?.treeSynced === false
-                ? 'Sync Deposit #0 Note Above First'
-                : busy
-                ? 'Generating Proof on Pi 4...'
-                : 'Generate Secret & Shield 10 MINA'}
-            </button>
+            {!walletAddr ? (
+              <button className="btn-action" onClick={connectAuro}>
+                Connect Auro Wallet
+              </button>
+            ) : (
+              <button
+                className="btn-action"
+                disabled={!circuitReady || busy || pool?.treeSynced === false}
+                onClick={handleShield}
+              >
+                {!circuitReady
+                  ? 'Loading ZK Circuit...'
+                  : pool?.treeSynced === false
+                  ? 'Sync Deposit Note Above First'
+                  : busy
+                  ? 'Generating Proof on Pi 4...'
+                  : notePassphrase.trim()
+                  ? 'Generate Encrypted Note & Shield 10 MINA'
+                  : 'Generate Secret & Shield 10 MINA'}
+              </button>
+            )}
 
             {depositStatus && <div className="status-box">{depositStatus}</div>}
 
@@ -352,12 +516,21 @@ export default function App() {
         ) : (
           <div className="panel">
             <p className="hint">
-              Proves membership in the Merkle tree and submits via the gasless relayer. Your fresh wallet needs <strong>0 MINA</strong> to receive funds.
+              Proves Merkle membership and relays to a <strong>0 MINA</strong> fresh wallet. Use the persistent server stealth queue to randomize timing and wait for a larger anonymity crowd even after closing your browser.
             </p>
+
+            {crowdCount <= 1 && (
+              <div className="warning-box">
+                <strong>Low Anonymity Set Warning ({crowdCount} deposit in pool):</strong>
+                <span>
+                  Withdrawing while you are the sole depositor reveals timing correlation. Make additional deposits first or set <strong>Minimum Pool Crowd</strong> below to 3+.
+                </span>
+              </div>
+            )}
 
             <div className="field-group">
               <div className="field-label-row">
-                <label>Secret Withdrawal Note (.json)</label>
+                <label>Secret Withdrawal Note (.json or .enc.json)</label>
                 <label className="file-btn">
                   Upload File
                   <input type="file" accept=".json" onChange={handleFileUpload} hidden />
@@ -365,11 +538,23 @@ export default function App() {
               </div>
               <textarea
                 rows={4}
-                placeholder='Paste contents of mina-shield-note-0.json here...'
+                placeholder="Paste contents of mina-shield-note-0.json here..."
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
               />
             </div>
+
+            {parsedPreview?.encrypted && (
+              <div className="field-group">
+                <label>Note Decryption Passphrase</label>
+                <input
+                  type="password"
+                  placeholder="Enter passphrase used when shielding..."
+                  value={unlockPassphrase}
+                  onChange={(e) => setUnlockPassphrase(e.target.value)}
+                />
+              </div>
+            )}
 
             <div className="field-group">
               <div className="field-label-row">
@@ -388,20 +573,33 @@ export default function App() {
 
             {generatedWallet && (
               <div className="warning-box">
-                <strong>Save this fresh wallet private key before withdrawing (import into Auro Wallet):</strong>
+                <strong>Save this fresh wallet private key before withdrawing (auto-wiped after submit):</strong>
                 <code>{generatedWallet.privateKey}</code>
               </div>
             )}
 
             <div className="field-group">
-              <label>Anti-Timing Correlation Delay</label>
+              <label>Server-Side Stealth Timing Delay (Survives Closing Browser)</label>
               <select
                 value={delaySeconds}
                 onChange={(e) => setDelaySeconds(Number(e.target.value))}
               >
                 <option value={0}>Instant Broadcast (Testing)</option>
-                <option value={120}>Random Delay (10s – 2 mins)</option>
-                <option value={900}>Random Delay (10s – 15 mins)</option>
+                <option value={300}>Stealth Queue: Random 15s – 5 mins</option>
+                <option value={1800}>Stealth Queue: Random 15s – 30 mins</option>
+                <option value={7200}>Stealth Queue: Random 15s – 2 hours</option>
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label>Minimum Pool Crowd Before Release</label>
+              <select
+                value={minCrowd}
+                onChange={(e) => setMinCrowd(Number(e.target.value))}
+              >
+                <option value={1}>Release immediately (1+ deposits)</option>
+                <option value={3}>Hold until pool has ≥ 3 deposits</option>
+                <option value={5}>Hold until pool has ≥ 5 deposits</option>
               </select>
             </div>
 
@@ -416,15 +614,15 @@ export default function App() {
 
             <button
               className="btn-action"
-              disabled={!circuitReady || !noteInput || !recipientAddr || countdown > 0 || busy}
+              disabled={!circuitReady || !noteInput || !recipientAddr || busy}
               onClick={handleUnshield}
             >
-              {countdown > 0
-                ? `Waiting Privacy Delay (${countdown}s)...`
-                : !circuitReady
+              {!circuitReady
                 ? 'Loading ZK Circuit...'
                 : busy
-                ? 'Generating Proof on Pi 4...'
+                ? 'Processing on Pi 4...'
+                : delaySeconds > 0 || minCrowd > 1
+                ? 'Schedule Stealth Withdrawal on Pi 4'
                 : 'Prove & Relay Anonymous Withdrawal'}
             </button>
 
@@ -439,6 +637,40 @@ export default function App() {
               >
                 View Anonymous Withdrawal on Minascan →
               </a>
+            )}
+
+            {pool?.queue && pool.queue.length > 0 && (
+              <div className="note-backup">
+                <div className="note-header">
+                  <span>Server Stealth Queue ({pool.queue.length})</span>
+                </div>
+                {pool.queue.map((job) => (
+                  <div key={job.id} className="summary-row" style={{ marginTop: 8 }}>
+                    <span>
+                      Note #{job.leafIndex} → {job.recipientAddress.slice(0, 8)}... (
+                      <strong>{job.status}</strong>
+                      {job.status === 'queued'
+                        ? ` · after ${new Date(job.executeAfter).toLocaleTimeString()} · ≥${job.minPoolDeposits} deposits`
+                        : ''}
+                      {job.error ? ` · ${job.error}` : ''})
+                    </span>
+                    {job.txHash ? (
+                      <a
+                        className="explorer-link"
+                        href={`https://minascan.io/devnet/tx/${job.txHash}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Minascan →
+                      </a>
+                    ) : job.status === 'queued' ? (
+                      <button className="btn-small" onClick={() => handleCancelQueue(job.id)}>
+                        Cancel
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         )}

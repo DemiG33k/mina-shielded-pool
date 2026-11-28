@@ -11,3 +11,4 @@ ui/dist/
 cache/
 *.log
 .DS_Store
+withdrawal-queue.json
