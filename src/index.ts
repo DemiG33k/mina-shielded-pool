@@ -1,4 +1,3 @@
-import { Add } from './Add.js';
-import { AddZkProgram, AddProgramProof } from './AddZkProgram.js';
+import { ShieldedPool } from './ShieldedPool.js';
 
-export { Add, AddZkProgram, AddProgramProof };
+export { ShieldedPool };

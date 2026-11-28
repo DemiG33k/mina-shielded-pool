@@ -1,4 +1,14 @@
 {
   "version": 1,
-  "deployAliases": {}
+  "deployAliases": {
+    "devnet": {
+      "networkId": "testnet",
+      "url": "https://devnet-plain-1.gcp.o1test.net/graphql",
+      "keyPath": "keys/devnet.json",
+      "feepayerKeyPath": "/home/demigeek/.cache/zkapp-cli/keys/neil.json",
+      "feepayerAlias": "neil",
+      "fee": "0.1",
+      "smartContract": "ShieldedPool"
+    }
+  }
 }

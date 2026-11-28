@@ -1,16 +1,22 @@
-# NodeJS
-build
-node_modules
-coverage
+# Private keys & local state (NEVER commit)
+keys/
+*.key
+.env
+pool-ledger.json
 
-# Editor
-.vscode
+# Dependencies & compiled build outputs
+node_modules/
+ui/node_modules/
+build/
+ui/dist/
 
-# System
+# o1js Pickles proving cache
+cache/
+
+# Logs & OS files
+*.log
 .DS_Store
 
-# Never commit keys to Git!
-keys
-
-# o1js cache
-cache
+# Secret withdrawal notes
+note.json
+mina-shield-note-*.json
