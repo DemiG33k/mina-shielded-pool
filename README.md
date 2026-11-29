@@ -1,21 +1,79 @@
-# Mina Shielded Pool (zkApp + Stealth Gasless Relayer)
+# Mina Shielded Pool (zkApp + Multi-Tier Stealth Relayer)
 
 Zero-knowledge commitment–nullifier privacy pool built on Mina Protocol (`o1js`), featuring a native Node.js Pickles prover/relayer backend and a React + Vite web interface served from a single unified process.
 
 - **Repository:** [DemiG33k/mina-shielded-pool](https://github.com/DemiG33k/mina-shielded-pool)
 - **Network:** Mina Devnet
-- **Contract Address (`ShieldedPool v2`):** `B62qjRYsr7boXk5pueNF6vgVDUxKKEG6Yask2cMn8pxmvjUdAYs6cui`
-- **Denomination:** `10 MINA` deposit (`1.2 MINA` in-circuit relayer fee cap · `8.8 MINA` net anonymous payout)
+- **Default Shared Pool Contracts:**
+  - **10 MINA Tier (`ShieldedPool`):** `B62qjRYsr7boXk5pueNF6vgVDUxKKEG6Yask2cMn8pxmvjUdAYs6cui` (tracked in `zkapp-v2.json` · `8.8 MINA` net payout after `1.2 MINA` relayer fee cap)
+  - **100 MINA Tier (`ShieldedPool100`):** Tracked in `zkapp-100.json` (`98.8 MINA` net payout after `1.2 MINA` relayer fee cap)
 
 ---
 
 ## Privacy & Architecture Features
 
+- **Multi-Tier Fixed Denominations:** Separate fixed-amount vaults (`10 MINA` and `100 MINA`) ensure every note within a tier is identical and fungible, preventing amount-matching correlation on block explorers while keeping circuit proving fast on low-power hardware.
 - **Zero-Knowledge Membership & Nullifiers:** Deposits hash a secret and nullifier secret with Poseidon and insert the commitment into an on-chain height-20 Merkle tree. Withdrawals prove Merkle membership and publish a unique nullifier via a gasless relayer so a `0 MINA` fresh wallet can receive funds with no on-chain link to the depositor.
 - **Persistent Stealth Queue:** Schedule withdrawals on the server with randomized time delays (`15s` up to `2 hours`) and minimum pool crowd thresholds (`>= 3` or `>= 5` deposits). Jobs persist in `withdrawal-queue.json` and execute automatically in the background even after closing your browser.
 - **Client-Side AES-256-GCM Note Encryption:** Optionally encrypt downloaded withdrawal notes in the browser using PBKDF2 (120,000 SHA-256 iterations) + AES-256-GCM (`Web Crypto API`) before saving `.enc.json` files to disk, paired with automatic browser memory wipe after submission.
-- **Resilient Local Merkle Ledger (`pool-ledger.json`):** Maintains commitment state locally and supports direct note JSON import in the UI so deposits and proofs continue working seamlessly even when public Devnet archive nodes time out.
+- **Resilient Multi-Tier Merkle Ledger (`pool-ledger.json`):** Maintains commitment state per tier locally and supports direct note JSON import in the UI so deposits and proofs continue working seamlessly even when public Devnet archive nodes time out.
 - **Optional Outbound Proxy Routing (`PROXY_URL`):** Optionally route relayed Devnet RPC broadcasts through an HTTP proxy (such as Tinyproxy over a VPN) so withdrawal broadcasts exit from a different IP address than your depositor wallet. If omitted, the server connects directly to Mina Devnet without requiring any proxy software.
+
+---
+
+## Switching & Changing the Contract Pool
+
+Out of the box, `zkapp-v2.json` (`10 MINA`) and `zkapp-100.json` (`100 MINA`) point to shared public contracts on Mina Devnet so everyone running the repository contributes to the same anonymity sets. Depending on what you need, you can switch tiers in the UI, point to another existing contract address, or deploy your own isolated pool contract.
+
+### 1. Switching Between the 10 MINA and 100 MINA Pools (Web UI)
+
+- **Manual Toggle:** Click **10 MINA Pool** or **100 MINA Pool** in the **Pool Denomination Tier** bar at the top of the Web UI to switch active vaults, balances, and anonymity set stats.
+- **Automatic Note Detection:** On the **2. Unshield** tab, pasting or uploading any `.json` or `.enc.json` withdrawal note automatically detects its `tier` / `zkAppAddress` and switches the UI to the matching pool contract.
+
+### 2. Pointing to a Different Existing Pool Contract Address
+
+To connect your relayer to another already-deployed `ShieldedPool` (`10 MINA`) or `ShieldedPool100` (`100 MINA`) contract on Devnet:
+
+1. Edit the `zkAppAddress` field in the corresponding config file (`zkapp-v2.json` for `10 MINA`, or `zkapp-100.json` for `100 MINA`):
+   ```json
+   {
+     "tier": "100",
+     "denomination": "100000000000",
+     "zkAppAddress": "B62q_NEW_POOL_CONTRACT_ADDRESS"
+   }
+   ```
+2. Clear the old contract's cached commitments in `pool-ledger.json` (or delete `pool-ledger.json` if starting fresh) so the server syncs the new contract's on-chain Merkle tree:
+   ```bash
+   rm -f pool-ledger.json
+   ```
+   *(Note: You do **not** need to delete `./cache` or `./cache-100`—Pickles proving keys are tied to the circuit math, not the `B62q...` contract address.)*
+3. Restart the service:
+   ```bash
+   sudo systemctl restart shielded-pool
+   ```
+
+### 3. Deploying Your Own Isolated / Private Pool Contract
+
+If you want to spin up a brand-new, separate `100 MINA` pool at a fresh `B62q...` address:
+
+1. Remove the existing `100 MINA` contract metadata, keypair, and local ledger entries:
+   ```bash
+   cd ~/shielded-pool
+   rm -f zkapp-100.json keys/devnet-100.json
+   ```
+   *(If `pool-ledger.json` already has deposits for the old `100 MINA` contract, remove `pool-ledger.json` or reset its `"100"` object so the new empty tree starts at index `0`.)*
+2. Run the deployment script (requires at least `1.5 MINA` on your fee-payer wallet in `keys/devnet-feepayer.json`):
+   ```bash
+   npm run build
+   node build/src/deploy-100.js
+   ```
+   This generates a fresh contract keypair in `keys/devnet-100.json`, deploys `ShieldedPool100` to Devnet, and writes the new public address to `zkapp-100.json`.
+3. Wait ~3 minutes for the deployment transaction to confirm on Devnet, then restart the server:
+   ```bash
+   sudo systemctl restart shielded-pool
+   ```
+
+> **Note on Changing Denominations:** Because the deposit amount (`10_000_000_000` or `100_000_000_000` nanomina) is compiled into the Pickles verification key, creating a pool with a custom amount (e.g., `50 MINA` or `1,000 MINA`) requires updating the constant in `src/ShieldedPool.ts`, deleting the corresponding `./cache*` folder so `o1js` recompiles the circuit, and deploying a new contract address.
 
 ---
 
@@ -60,7 +118,7 @@ node build/src/relayer-server.js
 
 Open **`http://localhost:5173`** (or **`http://<your-pi-ip>:5173`** on your LAN).
 
-> **Note:** On first startup, `o1js` compiles the Pickles ZK circuit (~2 minutes on a Raspberry Pi 4) and caches the proving keys in `./cache/`. Subsequent restarts load from `./cache/` in a few seconds.
+> **Note:** On first startup, `o1js` compiles the Pickles ZK circuits (~2 minutes per tier on a Raspberry Pi 4) and caches proving keys in `./cache/` (`10 MINA`) and `./cache-100/` (`100 MINA`). Subsequent restarts load from cache in a few seconds.
 
 ---
 
@@ -145,5 +203,5 @@ sudo systemctl restart shielded-pool
 
 ## Security & Operational Notes
 
-- **Never commit secrets or local state:** `.gitignore` excludes `keys/`, `pool-ledger.json`, `withdrawal-queue.json`, `mina-shield-note-*.json`, and `./cache/`. Keep those files strictly local.
-- **Anonymity Set:** Zero-knowledge proofs hide which deposit belongs to which withdrawal, but withdrawing when only `1` deposit exists in the pool leaks timing correlation. Wait until multiple deposits are in the pool (or set **Minimum Pool Crowd** to `3+` in the Stealth Queue) for stronger privacy.
+- **Never commit secrets or local state:** `.gitignore` excludes `keys/`, `pool-ledger.json`, `withdrawal-queue.json`, `mina-shield-note-*.json`, `./cache/`, and `./cache-100/`. Keep those files strictly local.
+- **Anonymity Set:** Zero-knowledge proofs hide which deposit belongs to which withdrawal, but withdrawing when only `1` deposit exists in a tier leaks timing correlation. Wait until multiple deposits are in that tier (or set **Minimum Pool Crowd** to `3+` in the Stealth Queue) for stronger privacy.
