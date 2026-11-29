@@ -1,3 +1,4 @@
+import forge from 'node-forge';
 import { useEffect, useState, type ChangeEvent } from 'react';
 import './App.css';
 
@@ -75,13 +76,32 @@ async function deriveAesKey(passphrase: string, salt: Uint8Array): Promise<Crypt
 async function encryptNote(noteObj: any, passphrase: string) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(passphrase, salt);
   const plaintext = new TextEncoder().encode(JSON.stringify(noteObj));
-  const cipherBuf = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    key,
-    plaintext
-  );
+
+  let ciphertextB64: string;
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const key = await deriveAesKey(passphrase, salt);
+    const cipherBuf = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv as BufferSource },
+      key,
+      plaintext
+    );
+    ciphertextB64 = bytesToB64(new Uint8Array(cipherBuf));
+  } else {
+    const keyBin = forge.pkcs5.pbkdf2(
+      forge.util.encodeUtf8(passphrase),
+      atob(bytesToB64(salt)),
+      120000,
+      32,
+      'sha256'
+    );
+    const cipher = forge.cipher.createCipher('AES-GCM', keyBin);
+    cipher.start({ iv: atob(bytesToB64(iv)), tagLength: 128 });
+    cipher.update(forge.util.createBuffer(atob(bytesToB64(plaintext)), 'raw'));
+    cipher.finish();
+    ciphertextB64 = btoa(cipher.output.getBytes() + cipher.mode.tag.getBytes());
+  }
+
   return {
     encrypted: true,
     cipher: 'AES-256-GCM',
@@ -90,7 +110,7 @@ async function encryptNote(noteObj: any, passphrase: string) {
     zkAppAddress: noteObj.zkAppAddress,
     salt: bytesToB64(salt),
     iv: bytesToB64(iv),
-    ciphertext: bytesToB64(new Uint8Array(cipherBuf)),
+    ciphertext: ciphertextB64,
   };
 }
 
@@ -98,13 +118,36 @@ async function decryptNote(encObj: any, passphrase: string) {
   const salt = b64ToBytes(encObj.salt);
   const iv = b64ToBytes(encObj.iv);
   const ciphertext = b64ToBytes(encObj.ciphertext);
-  const key = await deriveAesKey(passphrase, salt);
-  const plainBuf = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    key,
-    ciphertext as BufferSource
+
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const key = await deriveAesKey(passphrase, salt);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: iv as BufferSource },
+      key,
+      ciphertext as BufferSource
+    );
+    return JSON.parse(new TextDecoder().decode(plainBuf));
+  }
+
+  if (ciphertext.length < 16) throw new Error('Invalid ciphertext');
+  const bodyBytes = ciphertext.slice(0, ciphertext.length - 16);
+  const tagBytes = ciphertext.slice(ciphertext.length - 16);
+  const keyBin = forge.pkcs5.pbkdf2(
+    forge.util.encodeUtf8(passphrase),
+    atob(encObj.salt),
+    120000,
+    32,
+    'sha256'
   );
-  return JSON.parse(new TextDecoder().decode(plainBuf));
+  const decipher = forge.cipher.createDecipher('AES-GCM', keyBin);
+  decipher.start({
+    iv: atob(encObj.iv),
+    tagLength: 128,
+    tag: forge.util.createBuffer(atob(bytesToB64(tagBytes)), 'raw'),
+  });
+  decipher.update(forge.util.createBuffer(atob(bytesToB64(bodyBytes)), 'raw'));
+  if (!decipher.finish()) throw new Error('Wrong passphrase');
+  return JSON.parse(new TextDecoder().decode(b64ToBytes(btoa(decipher.output.getBytes()))));
 }
 
 export default function App() {
@@ -519,7 +562,7 @@ export default function App() {
             <div className="field-group">
               <label>Optional Note Encryption Passphrase (AES-256-GCM)</label>
               <input
-                type="password"
+                type="password" autoComplete="new-password"
                 placeholder="Leave blank for standard JSON, or enter a password to encrypt file..."
                 value={notePassphrase}
                 onChange={(e) => setNotePassphrase(e.target.value)}
@@ -622,7 +665,7 @@ export default function App() {
               <div className="field-group">
                 <label>Note Decryption Passphrase</label>
                 <input
-                  type="password"
+                  type="password" autoComplete="new-password"
                   placeholder="Enter passphrase used when shielding..."
                   value={unlockPassphrase}
                   onChange={(e) => setUnlockPassphrase(e.target.value)}
