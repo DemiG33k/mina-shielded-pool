@@ -1,3 +1,4 @@
+import NoteInspector from './NoteInspector';
 import forge from 'node-forge';
 import { useEffect, useState, type ChangeEvent } from 'react';
 import './App.css';
@@ -792,6 +793,10 @@ export default function App() {
           </div>
         )}
       </main>
-    </div>
+          <NoteInspector
+        decryptNoteFn={decryptNote}
+        connectedAddress={walletAddr || undefined}
+      />
+</div>
   );
 }

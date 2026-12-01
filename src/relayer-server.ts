@@ -1,3 +1,4 @@
+import { encryptQueueNote, decryptQueueNote, resolveRelayerFeeNanomina, inspectNoteAgainstLedger } from './privacy-upgrades.js';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -787,7 +788,7 @@ const server = http.createServer(async (req, res) => {
         id: `wd-${Date.now().toString(36)}`,
         tier: tierId,
         leafIndex: String(note.leafIndex),
-        note,
+        note: encryptQueueNote(note, relayerKey.toBase58()),
         recipientAddress: recipientAddress.trim(),
         executeAfter: Date.now() + randomWaitMs,
         minPoolDeposits: Math.max(1, Number(minPoolDeposits || 1)),
@@ -807,6 +808,21 @@ const server = http.createServer(async (req, res) => {
         executeAfter: job.executeAfter,
         minPoolDeposits: job.minPoolDeposits,
       });
+    }
+
+    if (url.pathname === '/api/inspect-note' && req.method === 'POST') {
+      try {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const result = inspectNoteAgainstLedger(parsed?.note, 'pool-ledger.json');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err?.message || 'Failed to inspect note' }));
+      }
+      return;
     }
 
     if (url.pathname === '/api/cancel-queue' && req.method === 'POST') {
