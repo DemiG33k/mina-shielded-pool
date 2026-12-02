@@ -760,7 +760,7 @@ export default function App() {
             {pool?.queue && pool.queue.length > 0 && (
               <div className="note-backup">
                 <div className="note-header">
-                  <span>Server Stealth Queue ({pool.queue.length})</span>
+                  <span>Server Stealth Queue ({pool.queue.length}){' '}<button type="button" onClick={async () => { await fetch('/api/clear-queue', { method: 'POST' }); }} style={{ marginLeft: '0.75rem', padding: '0.2rem 0.55rem', fontSize: '0.75rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.2)', background: 'rgba(255,255,255,0.08)', color: '#cbd5e1', cursor: 'pointer' }}>Clear Finished</button></span>
                 </div>
                 {pool.queue.map((job) => (
                   <div key={job.id} className="summary-row" style={{ marginTop: 8 }}>

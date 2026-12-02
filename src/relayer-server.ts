@@ -544,18 +544,19 @@ async function processWithdrawalQueue() {
 
   const nextJob = queue.find((j) => {
     if (j.status !== 'queued' || now < j.executeAfter) return false;
-    const tierId = j.tier || resolveNoteTier(j.note);
+    const tierId = j.tier || resolveNoteTier(decryptQueueNote(j.note, relayerKey.toBase58()));
     const t = tiers[tierId];
     return t.circuitReady && Number(t.nextIndex || 0) >= j.minPoolDeposits;
   });
   if (!nextJob || !nextJob.note) return;
+  const decryptedNote = decryptQueueNote(nextJob.note, relayerKey.toBase58());
 
-  const tierId = nextJob.tier || resolveNoteTier(nextJob.note);
+  const tierId = nextJob.tier || resolveNoteTier(decryptedNote);
   nextJob.status = 'proving';
   saveQueue(queue);
 
   try {
-    const hash = await executeRelayedWithdrawal(nextJob.note, nextJob.recipientAddress, tierId);
+    const hash = await executeRelayedWithdrawal(decryptedNote, nextJob.recipientAddress, tierId);
     const updated = loadQueue().map((item) =>
       item.id === nextJob.id
         ? { ...item, status: 'completed' as const, txHash: hash, note: undefined }
@@ -822,6 +823,15 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err?.message || 'Failed to inspect note' }));
       }
+      return;
+    }
+
+    if (url.pathname === '/api/clear-queue' && req.method === 'POST') {
+      const current = loadQueue();
+      const filtered = current.filter((item: any) => item.status === 'queued' || item.status === 'proving');
+      saveQueue(filtered);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, cleared: current.length - filtered.length, queue: filtered }));
       return;
     }
 
