@@ -211,3 +211,8 @@ sudo systemctl restart shielded-pool
 * **Offline Note Status & Self-Linkage Inspector (`ui/src/NoteInspector.tsx`):** Drop one or more `.json` or `.enc.json` note files into the UI to check pool tier, deposit confirmation, anonymity crowd size, and spent/unspent nullifier status without starting a proof. Includes a recipient address check that warns against accidental self-linkage to your connected wallet or relayer address.
 * **Dynamic Relayer Fees (`config.json`):** Queries on-chain account existence before relaying—charging `1.2 MINA` for brand-new accounts (covering Mina's `1.0 MINA` account-creation fee plus gas) and `0.2 MINA` for existing wallets (configurable in `config.json`).
 * **Stealth Queue Cleanup (`POST /api/clear-queue`):** The **Clear Finished** button in the Server Stealth Queue panel purges `completed` and `failed` receipts from disk and the UI while preserving active `queued` and `proving` jobs, removing local note-to-recipient history.
+
+### Choosing a Pool Contract (Shared vs. New Deployment)
+
+* **Recommended — Join the Existing Shared Pools:** Keep the included `zkapp-v2.json` (10 MINA) and `zkapp-100.json` (100 MINA) contract addresses as-is. Sharing the same on-chain vaults pools all users into a single larger anonymity set, and the server's GraphQL archive resync automatically reconstructs the local Merkle tree without requiring note files from other depositors. You only need to generate and fund your own local relayer wallet in `config.json` and set `QUEUE_ENCRYPTION_KEY`.
+* **Optional — Deploy Your Own Pool Contracts:** Only run a fresh zkApp deployment if you are modifying the `o1js` circuit, adding a new denomination tier, or starting an isolated test environment.
