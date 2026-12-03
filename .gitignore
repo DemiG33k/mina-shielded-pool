@@ -13,3 +13,6 @@ cache/
 *.log
 .DS_Store
 cache-100/
+pool-ledger.json*
+withdrawal-queue.json*
+*.bak

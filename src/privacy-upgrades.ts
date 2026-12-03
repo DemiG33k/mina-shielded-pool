@@ -11,15 +11,21 @@ export interface EncryptedQueuePayload {
 
 const MAX_RELAYER_FEE_NANOMINA = 1_200_000_000n; // 1.2 MINA circuit cap
 
-function deriveQueueKey(feepayerPrivateKey: string): Buffer {
-  return crypto.scryptSync(feepayerPrivateKey, 'mina-shielded-pool-queue-v1', 32);
+function deriveQueueKey(_unused?: string): Buffer {
+  return (() => {
+    const raw = process.env.QUEUE_ENCRYPTION_KEY?.trim();
+    if (!raw) throw new Error('QUEUE_ENCRYPTION_KEY environment variable is not set');
+    return /^[0-9a-fA-F]{64}$/.test(raw)
+      ? Buffer.from(raw, 'hex')
+      : crypto.scryptSync(raw, 'mina-shielded-pool-queue-v2', 32);
+  })();
 }
 
 export function encryptQueueNote(
   note: { secret: string; nullifierSecret: string; [k: string]: any },
-  feepayerPrivateKey: string
+  _feepayerPrivateKey?: string
 ): EncryptedQueuePayload {
-  const key = deriveQueueKey(feepayerPrivateKey);
+  const key = deriveQueueKey();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const plaintext = Buffer.from(JSON.stringify(note), 'utf8');
@@ -35,12 +41,12 @@ export function encryptQueueNote(
 
 export function decryptQueueNote(
   noteOrEnc: any,
-  feepayerPrivateKey: string
+  _feepayerPrivateKey?: string
 ): { secret: string; nullifierSecret: string; [k: string]: any } {
   if (!noteOrEnc || !noteOrEnc.encryptedAtRest) {
     return noteOrEnc;
   }
-  const key = deriveQueueKey(feepayerPrivateKey);
+  const key = deriveQueueKey();
   const decipher = crypto.createDecipheriv(
     'aes-256-gcm',
     key,
