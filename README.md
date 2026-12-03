@@ -216,3 +216,9 @@ sudo systemctl restart shielded-pool
 
 * **Recommended — Join the Existing Shared Pools:** Keep the included `zkapp-v2.json` (10 MINA) and `zkapp-100.json` (100 MINA) contract addresses as-is. Sharing the same on-chain vaults pools all users into a single larger anonymity set, and the server's GraphQL archive resync automatically reconstructs the local Merkle tree without requiring note files from other depositors. You only need to generate and fund your own local relayer wallet in `config.json` and set `QUEUE_ENCRYPTION_KEY`.
 * **Optional — Deploy Your Own Pool Contracts:** Only run a fresh zkApp deployment if you are modifying the `o1js` circuit, adding a new denomination tier, or starting an isolated test environment.
+
+### Flat Relayer Fee & Uniform Payout Design
+
+* **Fixed 1.2 MINA Relayer Fee (`8.8 MINA` / `98.8 MINA` Payouts):** Every withdrawal deducts a flat `1.2 MINA` relayer fee regardless of whether the destination wallet is brand new or already active on-chain.
+* **Preserves Anonymity Set Uniformity:** Keeping every exit identical in value prevents on-chain observers from splitting the anonymity set into fresh-wallet vs. existing-wallet cohorts based on payout size.
+* **Relayer Gas Subsidy:** When withdrawing to a brand-new `0 MINA` address, the Mina protocol burns `1.0 MINA` from the relayer for account creation plus network gas. When withdrawing to an already-activated address, the unburned `1.0 MINA` remains in the relayer wallet to subsidize future fresh-wallet withdrawals.
