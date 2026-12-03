@@ -209,7 +209,7 @@ sudo systemctl restart shielded-pool
 
 * **Encrypted Stealth Queue at Rest (`withdrawal-queue.json`):** Delayed stealth withdrawals encrypt note secrets on disk using `AES-256-GCM` (key derived from the local relayer key in `src/privacy-upgrades.ts`) and decrypt them in RAM only while generating the Pickles proof.
 * **Offline Note Status & Self-Linkage Inspector (`ui/src/NoteInspector.tsx`):** Drop one or more `.json` or `.enc.json` note files into the UI to check pool tier, deposit confirmation, anonymity crowd size, and spent/unspent nullifier status without starting a proof. Includes a recipient address check that warns against accidental self-linkage to your connected wallet or relayer address.
-* **Dynamic Relayer Fees (`config.json`):** Queries on-chain account existence before relaying—charging `1.2 MINA` for brand-new accounts (covering Mina's `1.0 MINA` account-creation fee plus gas) and `0.2 MINA` for existing wallets (configurable in `config.json`).
+- **Flat Relayer Fee (`1.2 MINA`):** Deducts a uniform `1.2 MINA` relayer fee on every withdrawal (`8.8 MINA` payout on the 10 MINA tier; `98.8 MINA` on the 100 MINA tier) so all exits share identical output amounts rather than revealing whether a destination wallet was brand-new or pre-existing.
 * **Stealth Queue Cleanup (`POST /api/clear-queue`):** The **Clear Finished** button in the Server Stealth Queue panel purges `completed` and `failed` receipts from disk and the UI while preserving active `queued` and `proving` jobs, removing local note-to-recipient history.
 
 ### Choosing a Pool Contract (Shared vs. New Deployment)
