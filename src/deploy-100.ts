@@ -59,7 +59,7 @@ async function main() {
   const sent = await tx.send();
   console.log(`Deployment tx hash: ${sent.hash}`);
 
-  fs.mkdirSync('keys', { recursive: true });
+  fs.mkdirSync('keys', { recursive: true, mode: 0o700 });
   fs.writeFileSync(
     'keys/devnet-100.json',
     JSON.stringify(

@@ -17,7 +17,7 @@ async function main() {
   const feePayerKey = PrivateKey.fromBase58(feePayerKeyData.privateKey);
   const feePayer = feePayerKey.toPublicKey();
 
-  fs.mkdirSync('keys', { recursive: true });
+  fs.mkdirSync('keys', { recursive: true, mode: 0o700 });
   let zkAppKey: PrivateKey;
   if (fs.existsSync('keys/devnet-v2.json')) {
     const saved = JSON.parse(fs.readFileSync('keys/devnet-v2.json', 'utf8'));

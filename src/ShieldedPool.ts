@@ -12,6 +12,7 @@ import {
   PublicKey,
   UInt64,
   AccountUpdate,
+  Permissions,
 } from 'o1js';
 
 export const TREE_HEIGHT = 20;
@@ -30,6 +31,25 @@ export class ShieldedPool extends SmartContract {
     deposit: Field,
     withdrawal: Field,
   };
+
+  async deploy() {
+    await super.deploy();
+    this.account.permissions.set({
+      ...Permissions.default(),
+      editState: Permissions.proof(),
+      send: Permissions.proof(),
+      receive: Permissions.none(),
+      setPermissions: Permissions.impossible(),
+      setVerificationKey:
+        Permissions.VerificationKey.impossibleDuringCurrentVersion(),
+      setDelegate: Permissions.impossible(),
+      setTiming: Permissions.impossible(),
+      setZkappUri: Permissions.impossible(),
+      setTokenSymbol: Permissions.impossible(),
+      incrementNonce: Permissions.impossible(),
+      setVotingFor: Permissions.impossible(),
+    });
+  }
 
   init() {
     super.init();
@@ -109,6 +129,25 @@ export class ShieldedPool100 extends SmartContract {
     deposit: Field,
     withdrawal: Field,
   };
+
+  async deploy() {
+    await super.deploy();
+    this.account.permissions.set({
+      ...Permissions.default(),
+      editState: Permissions.proof(),
+      send: Permissions.proof(),
+      receive: Permissions.none(),
+      setPermissions: Permissions.impossible(),
+      setVerificationKey:
+        Permissions.VerificationKey.impossibleDuringCurrentVersion(),
+      setDelegate: Permissions.impossible(),
+      setTiming: Permissions.impossible(),
+      setZkappUri: Permissions.impossible(),
+      setTokenSymbol: Permissions.impossible(),
+      incrementNonce: Permissions.impossible(),
+      setVotingFor: Permissions.impossible(),
+    });
+  }
 
   init() {
     super.init();

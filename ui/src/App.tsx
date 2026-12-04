@@ -17,6 +17,7 @@ interface TierInfo {
   zkAppAddress: string;
   poolBalance: string;
   nextIndex: string;
+  unspentCount?: number;
   treeSynced?: boolean;
   rpcError?: string;
 }
@@ -24,11 +25,11 @@ interface TierInfo {
 interface QueuedJob {
   id: string;
   tier?: TierId;
-  leafIndex: string;
-  recipientAddress: string;
+  leafIndex?: string;
+  recipientAddress?: string;
   executeAfter: number;
   minPoolDeposits: number;
-  status: 'queued' | 'proving' | 'completed' | 'failed';
+  status: 'queued' | 'proving' | 'broadcast' | 'completed' | 'failed';
   createdAt: string;
   txHash?: string;
   error?: string;
@@ -296,7 +297,7 @@ export default function App() {
     setDepositTxHash('');
     setBusy(true);
     try {
-      setDepositStatus(`Step 1/3 (${activePool.label}): Connecting to pi-rubberduck prover...`);
+      setDepositStatus(`Step 1/3 (${activePool.label}): Connecting to local relayer prover...`);
       const res = await fetch('/api/build-deposit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -395,7 +396,7 @@ export default function App() {
         return;
       }
 
-      setWithdrawStatus(`Step 1/4 (${activePool.label}): Connecting to pi-rubberduck prover...`);
+      setWithdrawStatus(`Step 1/4 (${activePool.label}): Connecting to local relayer prover...`);
       const relayRes = await fetch('/api/relay-withdraw', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -431,7 +432,8 @@ export default function App() {
   }
 
   const circuitReady = Boolean(activePool?.circuitReady);
-  const crowdCount = Number(activePool?.nextIndex || 0);
+  const totalDeposits = Number(activePool?.nextIndex || 0);
+  const crowdCount = typeof activePool?.unspentCount === 'number' ? activePool.unspentCount : totalDeposits;
   const crowdLabel =
     crowdCount >= 10
       ? 'Strong Crowd'
@@ -497,7 +499,7 @@ export default function App() {
         </div>
         <div className="stat-card">
           <label>Anonymity Set ({selectedTier} MINA)</label>
-          <strong>{crowdCount} Deposits</strong>
+          <strong>{crowdCount} Unspent ({totalDeposits} Total)</strong>
           <span className={`badge ${crowdCount >= 3 ? 'good' : 'warn'}`}>{crowdLabel}</span>
         </div>
         <div className="stat-card">
@@ -534,7 +536,7 @@ export default function App() {
             <div className="warning-box">
               <strong>{selectedTier} MINA Pool Contract Not Deployed Yet:</strong>
               <span>
-                Run <code>node build/src/deploy-100.js</code> on <code>pi-rubberduck</code> and restart <code>shielded-pool</code> to activate the 100 MINA vault.
+                Run <code>node build/src/deploy-100.js</code> on <code>local relayer</code> and restart <code>shielded-pool</code> to activate the 100 MINA vault.
               </span>
             </div>
           </div>
@@ -765,8 +767,7 @@ export default function App() {
                 {pool.queue.map((job) => (
                   <div key={job.id} className="summary-row" style={{ marginTop: 8 }}>
                     <span>
-                      [{job.tier || '10'} MINA] Note #{job.leafIndex} →{' '}
-                      {job.recipientAddress.slice(0, 8)}... (<strong>{job.status}</strong>
+                      [{job.tier || '10'} MINA] Job {job.id} (<strong>{job.status}</strong>
                       {job.status === 'queued'
                         ? ` · after ${new Date(job.executeAfter).toLocaleTimeString()} · ≥${job.minPoolDeposits} deposits`
                         : ''}

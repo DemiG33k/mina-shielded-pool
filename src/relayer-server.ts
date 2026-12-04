@@ -1,4 +1,5 @@
-import { encryptQueueNote, decryptQueueNote, resolveRelayerFeeNanomina, inspectNoteAgainstLedger } from './privacy-upgrades.js';
+import { encryptQueueNote, decryptQueueNote, inspectNoteAgainstLedger } from './privacy-upgrades.js';
+import crypto from 'crypto';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -25,6 +26,9 @@ import {
 type TierId = '10' | '100';
 
 const PORT = 5173;
+const MAX_BODY_BYTES = 64 * 1024;
+const BROADCAST_CONFIRM_TIMEOUT_MS = 12 * 60 * 1000;
+const MAX_QUEUE_ATTEMPTS = 3;
 const DIST_DIR = path.resolve('ui/dist');
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -40,7 +44,10 @@ const RPC_ENDPOINTS = [
   'https://mina-devnet-graphql.aurowallet.com/graphql',
   'https://api.minascan.io/node/devnet/v1/graphql',
 ];
-const ARCHIVE_ENDPOINTS = ['https://api.minascan.io/archive/devnet/v1/graphql'];
+const ARCHIVE_ENDPOINTS = [
+  'https://mina-devnet-graphql.aurowallet.com/graphql',
+  'https://api.minascan.io/archive/devnet/v1/graphql',
+];
 const RELAYER_FEE_NANOMINA = '1200000000';
 const LEDGER_FILE = 'pool-ledger.json';
 const QUEUE_FILE = 'withdrawal-queue.json';
@@ -77,15 +84,56 @@ interface MultiTierLedger {
 interface QueuedWithdrawal {
   id: string;
   tier?: TierId;
-  leafIndex: string;
+  leafIndex?: string;
   note?: any;
-  recipientAddress: string;
+  nullifier?: string;
+  recipientAddress?: string;
   executeAfter: number;
   minPoolDeposits: number;
-  status: 'queued' | 'proving' | 'completed' | 'failed';
+  status: 'queued' | 'proving' | 'broadcast' | 'completed' | 'failed';
   createdAt: string;
+  broadcastAt?: number;
+  attempts?: number;
   txHash?: string;
   error?: string;
+}
+
+function writeJsonAtomic(filePath: string, data: unknown) {
+  const serialized = JSON.stringify(data, null, 2);
+  if (fs.existsSync(filePath)) {
+    try {
+      const existing = fs.readFileSync(filePath, 'utf8');
+      JSON.parse(existing);
+      fs.writeFileSync(`${filePath}.bak`, existing, { mode: 0o600 });
+    } catch {}
+  }
+  const tmpPath = `${filePath}.tmp.${process.pid}`;
+  const fd = fs.openSync(tmpPath, 'w', 0o600);
+  try {
+    fs.writeSync(fd, serialized, 0, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, filePath);
+}
+
+function readJsonWithBackup<T>(filePath: string, fallback: T): { data: T; corrupted: boolean } {
+  for (const candidate of [filePath, `${filePath}.bak`]) {
+    if (!fs.existsSync(candidate)) continue;
+    try {
+      const raw = fs.readFileSync(candidate, 'utf8');
+      const parsed = JSON.parse(raw) as T;
+      if (candidate !== filePath) {
+        log(`[WARN] Recovered ${filePath} from ${candidate}`);
+      }
+      return { data: parsed, corrupted: false };
+    } catch (err: any) {
+      log(`[ERROR] Failed parsing ${candidate}: ${err.message}`);
+    }
+  }
+  const existed = fs.existsSync(filePath) || fs.existsSync(`${filePath}.bak`);
+  return { data: fallback, corrupted: existed };
 }
 
 function emptyTierLedger(): SingleTierLedger {
@@ -93,32 +141,32 @@ function emptyTierLedger(): SingleTierLedger {
 }
 
 function loadAllLedgers(): MultiTierLedger {
-  try {
-    if (fs.existsSync(LEDGER_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(LEDGER_FILE, 'utf8'));
-      if (parsed.tiers) {
-        return {
-          tiers: {
-            '10': { ...emptyTierLedger(), ...(parsed.tiers['10'] || {}) },
-            '100': { ...emptyTierLedger(), ...(parsed.tiers['100'] || {}) },
-          },
-        };
-      }
-      // Auto-migrate legacy single-tier ledger into tier "10"
-      const migrated: MultiTierLedger = {
+  const { data: parsed, corrupted } = readJsonWithBackup<any>(LEDGER_FILE, null);
+  if (parsed) {
+    if (parsed.tiers) {
+      return {
         tiers: {
-          '10': {
-            commitments: parsed.commitments || {},
-            pending: parsed.pending || {},
-            nullifiers: parsed.nullifiers || [],
-          },
-          '100': emptyTierLedger(),
+          '10': { ...emptyTierLedger(), ...(parsed.tiers['10'] || {}) },
+          '100': { ...emptyTierLedger(), ...(parsed.tiers['100'] || {}) },
         },
       };
-      fs.writeFileSync(LEDGER_FILE, JSON.stringify(migrated, null, 2));
-      return migrated;
     }
-  } catch {}
+    const migrated: MultiTierLedger = {
+      tiers: {
+        '10': {
+          commitments: parsed.commitments || {},
+          pending: parsed.pending || {},
+          nullifiers: parsed.nullifiers || [],
+        },
+        '100': emptyTierLedger(),
+      },
+    };
+    writeJsonAtomic(LEDGER_FILE, migrated);
+    return migrated;
+  }
+  if (corrupted) {
+    throw new Error(`Refusing to overwrite corrupted ${LEDGER_FILE} — inspect ${LEDGER_FILE}.bak manually.`);
+  }
   return { tiers: { '10': emptyTierLedger(), '100': emptyTierLedger() } };
 }
 
@@ -129,20 +177,19 @@ function loadTierLedger(tier: TierId): SingleTierLedger {
 function saveTierLedger(tier: TierId, data: SingleTierLedger) {
   const all = loadAllLedgers();
   all.tiers[tier] = data;
-  fs.writeFileSync(LEDGER_FILE, JSON.stringify(all, null, 2));
+  writeJsonAtomic(LEDGER_FILE, all);
 }
 
 function loadQueue(): QueuedWithdrawal[] {
-  try {
-    if (fs.existsSync(QUEUE_FILE)) {
-      return JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8'));
-    }
-  } catch {}
-  return [];
+  const { data, corrupted } = readJsonWithBackup<QueuedWithdrawal[]>(QUEUE_FILE, []);
+  if (corrupted) {
+    throw new Error(`Refusing to overwrite corrupted ${QUEUE_FILE} — inspect ${QUEUE_FILE}.bak manually.`);
+  }
+  return Array.isArray(data) ? data : [];
 }
 
 function saveQueue(items: QueuedWithdrawal[]) {
-  fs.writeFileSync(QUEUE_FILE, JSON.stringify(items, null, 2));
+  writeJsonAtomic(QUEUE_FILE, items);
 }
 
 const config = JSON.parse(fs.readFileSync('config.json', 'utf8'));
@@ -151,6 +198,27 @@ const feePayerKeyData = JSON.parse(
 );
 const relayerKey = PrivateKey.fromBase58(feePayerKeyData.privateKey);
 const relayerAddress = relayerKey.toPublicKey();
+
+function recoverStaleQueueJobs() {
+  try {
+    const queue = loadQueue();
+    let changed = false;
+    for (const job of queue) {
+      if (job.status === 'proving') {
+        job.status = 'queued';
+        job.error = 'Recovered after relayer restart';
+        changed = true;
+      }
+    }
+    if (changed) {
+      saveQueue(queue);
+      log('Recovered stale proving queue job(s) back to queued');
+    }
+  } catch (err: any) {
+    log(`Queue startup recovery check warning: ${err.message}`);
+  }
+}
+recoverStaleQueueJobs();
 
 function setNetwork(rpcUrl = RPC_ENDPOINTS[0], archiveUrl = ARCHIVE_ENDPOINTS[0]) {
   Mina.setActiveInstance(Mina.Network({ mina: rpcUrl, archive: archiveUrl }));
@@ -218,7 +286,7 @@ const tiers: Record<TierId, TierRuntime> = {
     commitments: [],
     nullifiers: [],
     treeSynced: true,
-    rpcError: addr100 ? '' : 'Not deployed yet — run npm run deploy:100 on Pi 4',
+    rpcError: addr100 ? '' : 'Not deployed yet',
   },
 };
 
@@ -312,6 +380,14 @@ function computeTreeRoot(commitments: string[], count: number): Field {
   return tree.getRoot();
 }
 
+function computeNullifierRoot(nullifiers: string[]): Field {
+  const map = new MerkleMap();
+  for (const n of nullifiers) {
+    if (n) map.set(Field(n), Field(1));
+  }
+  return map.getRoot();
+}
+
 async function syncTierState(tierId: TierId): Promise<TierRuntime> {
   const t = tiers[tierId];
   if (!t.deployed || !t.zkAppAddress || !t.zkApp) return t;
@@ -326,16 +402,32 @@ async function syncTierState(tierId: TierId): Promise<TierRuntime> {
     const poolBalance = acct.account.balance.toString();
     const nextIndex = t.zkApp.nextIndex.get().toString();
     const count = Number(nextIndex);
-    const onChainRoot = t.zkApp.commitmentsRoot.get();
+    const onChainCommitmentsRoot = t.zkApp.commitmentsRoot.get();
+    const onChainNullifiersRoot = t.zkApp.nullifiersRoot.get();
     const ledger = loadTierLedger(tierId);
 
     let ledgerChanged = false;
+
+    const candidateCommitments: string[] = [];
+    let hasPendingPromotion = false;
     for (let i = 0; i < count; i++) {
       const key = String(i);
-      if (!ledger.commitments[key] && ledger.pending?.[key]) {
-        ledger.commitments[key] = ledger.pending[key];
-        delete ledger.pending[key];
-        ledgerChanged = true;
+      if (ledger.commitments[key]) {
+        candidateCommitments[i] = ledger.commitments[key];
+      } else if (ledger.pending?.[key]) {
+        candidateCommitments[i] = ledger.pending[key];
+        hasPendingPromotion = true;
+      }
+    }
+
+    if (hasPendingPromotion && computeTreeRoot(candidateCommitments, count).equals(onChainCommitmentsRoot).toBoolean()) {
+      for (let i = 0; i < count; i++) {
+        const key = String(i);
+        if (!ledger.commitments[key] && ledger.pending?.[key]) {
+          ledger.commitments[key] = ledger.pending[key];
+          delete ledger.pending[key];
+          ledgerChanged = true;
+        }
       }
     }
 
@@ -346,16 +438,17 @@ async function syncTierState(tierId: TierId): Promise<TierRuntime> {
       }
     }
 
-    let treeSynced = computeTreeRoot(localCommitments, count).equals(onChainRoot).toBoolean();
-    let archiveNullifiers: string[] = [];
+    let treeSynced = computeTreeRoot(localCommitments, count).equals(onChainCommitmentsRoot).toBoolean();
+    let nullifierSynced = computeNullifierRoot(ledger.nullifiers).equals(onChainNullifiersRoot).toBoolean();
 
-    if (!treeSynced && count > 0) {
+    if ((!treeSynced || !nullifierSynced) && count > 0) {
       for (const archiveUrl of ARCHIVE_ENDPOINTS) {
         try {
           setNetwork(RPC_ENDPOINTS[0], archiveUrl);
           const rawEvents = await withTimeout(t.zkApp.fetchEvents(), 12000, `fetchEvents(${tierId})`);
           rawEvents.sort((a: any, b: any) => Number(a.blockHeight) - Number(b.blockHeight));
           const archiveCommitments: string[] = [];
+          const archiveNullifiers: string[] = [];
           for (const ev of rawEvents) {
             const raw = ev.event.data as unknown;
             const fieldVal = (Array.isArray(raw) ? raw[0] : raw) as { toString(): string };
@@ -363,29 +456,37 @@ async function syncTierState(tierId: TierId): Promise<TierRuntime> {
             if (ev.type === 'withdrawal') archiveNullifiers.push(fieldVal.toString());
           }
           for (let i = 0; i < count; i++) {
-            if (archiveCommitments[i]) {
+            if (archiveCommitments[i] && ledger.commitments[String(i)] !== archiveCommitments[i]) {
               localCommitments[i] = archiveCommitments[i];
               ledger.commitments[String(i)] = archiveCommitments[i];
+              if (ledger.pending?.[String(i)]) delete ledger.pending[String(i)];
               ledgerChanged = true;
             }
           }
-          treeSynced = computeTreeRoot(localCommitments, count).equals(onChainRoot).toBoolean();
-          break;
+          if (archiveNullifiers.length > 0) {
+            const merged = Array.from(new Set([...ledger.nullifiers, ...archiveNullifiers]));
+            if (merged.length !== ledger.nullifiers.length) {
+              ledger.nullifiers = merged;
+              ledgerChanged = true;
+            }
+          }
+          treeSynced = computeTreeRoot(localCommitments, count).equals(onChainCommitmentsRoot).toBoolean();
+          nullifierSynced = computeNullifierRoot(ledger.nullifiers).equals(onChainNullifiersRoot).toBoolean();
+          if (treeSynced && nullifierSynced) break;
         } catch {}
       }
     }
 
     if (ledgerChanged) saveTierLedger(tierId, ledger);
-    const mergedNullifiers = Array.from(new Set([...archiveNullifiers, ...ledger.nullifiers]));
 
     t.poolBalance = poolBalance;
     t.nextIndex = nextIndex;
     t.commitments = localCommitments;
-    t.nullifiers = mergedNullifiers;
-    t.treeSynced = treeSynced;
-    t.rpcError = treeSynced
+    t.nullifiers = [...ledger.nullifiers];
+    t.treeSynced = treeSynced && nullifierSynced;
+    t.rpcError = t.treeSynced
       ? ''
-      : `Local ${t.label} ledger missing an earlier deposit — upload note JSON to sync.`;
+      : `Local ${t.label} ledger out of sync with on-chain state — import note JSON or wait for archive sync.`;
   } catch (err: any) {
     t.rpcError = err?.message || 'RPC sync pending';
   }
@@ -433,8 +534,10 @@ async function prepareWithdrawal(note: any, recipientAddress: string, tierId: Ti
   }
 
   const ledger = loadTierLedger(tierId);
-  ledger.commitments[String(leafIdxNum)] = computedCommitment.toString();
-  saveTierLedger(tierId, ledger);
+  if (ledger.commitments[String(leafIdxNum)] !== computedCommitment.toString()) {
+    ledger.commitments[String(leafIdxNum)] = computedCommitment.toString();
+    saveTierLedger(tierId, ledger);
+  }
 
   const nullifierMap = new MerkleMap();
   synced.nullifiers.forEach((n) => nullifierMap.set(Field(n), Field(1)));
@@ -464,7 +567,7 @@ async function executeRelayedWithdrawal(
   note: any,
   recipientAddress: string,
   tierId: TierId
-): Promise<string> {
+): Promise<{ txHash: string; nullifier: string }> {
   const t = tiers[tierId];
   if (!t.circuitReady || !t.zkApp) {
     throw new Error(`${t.label} ZK circuit is still compiling on server.`);
@@ -495,7 +598,7 @@ async function executeRelayedWithdrawal(
       }
     );
 
-    setProverStatus(`Step 3/4 (${t.label}): Generating Pickles ZK proof on Pi 4 (~60-90s)...`);
+    setProverStatus(`Step 3/4 (${t.label}): Generating Pickles ZK proof (~60-90s)...`);
     await tx.prove();
     tx.sign([relayerKey]);
 
@@ -524,13 +627,7 @@ async function executeRelayedWithdrawal(
       throw new Error(`Devnet broadcast failed -> ${rpcErrors.join(' | ')}`);
     }
 
-    const ledger = loadTierLedger(tierId);
-    if (!ledger.nullifiers.includes(prep.nullifier.toString())) {
-      ledger.nullifiers.push(prep.nullifier.toString());
-      saveTierLedger(tierId, ledger);
-    }
-
-    return txHash;
+    return { txHash, nullifier: prep.nullifier.toString() };
   } finally {
     proverBusy = false;
     setProverStatus('Ready');
@@ -538,61 +635,168 @@ async function executeRelayedWithdrawal(
 }
 
 async function processWithdrawalQueue() {
-  if (proverBusy) return;
   const queue = loadQueue();
+  let queueChanged = false;
   const now = Date.now();
 
+  // 1. Check confirmation status for any broadcast jobs before purging notes or adding nullifiers
+  for (const job of queue) {
+    if (job.status !== 'broadcast' || !job.note) continue;
+    try {
+      const decryptedNote = decryptQueueNote(job.note, relayerKey.toBase58());
+      const tierId = job.tier || resolveNoteTier(decryptedNote);
+      const nullifier =
+        job.nullifier || Poseidon.hash([Field(decryptedNote.nullifierSecret)]).toString();
+      const synced = await syncTierState(tierId);
+
+      if (synced.nullifiers.includes(nullifier)) {
+        const ledger = loadTierLedger(tierId);
+        if (!ledger.nullifiers.includes(nullifier)) {
+          ledger.nullifiers.push(nullifier);
+          saveTierLedger(tierId, ledger);
+        }
+        job.status = 'completed';
+        job.note = undefined;
+        job.leafIndex = undefined;
+        job.recipientAddress = undefined;
+        job.error = undefined;
+        queueChanged = true;
+        log(`Queue job ${job.id} confirmed on-chain (${job.txHash}); encrypted note purged.`);
+      } else if (job.broadcastAt && now - job.broadcastAt > BROADCAST_CONFIRM_TIMEOUT_MS) {
+        const attempts = (job.attempts || 1) + 1;
+        if (attempts > MAX_QUEUE_ATTEMPTS) {
+          job.status = 'failed';
+          job.error = 'Transaction not confirmed after 3 broadcast attempts';
+        } else {
+          job.status = 'queued';
+          job.attempts = attempts;
+          job.txHash = undefined;
+          job.broadcastAt = undefined;
+          job.error = `Re-queued for attempt ${attempts}/${MAX_QUEUE_ATTEMPTS} after unconfirmed broadcast`;
+        }
+        queueChanged = true;
+      }
+    } catch (err: any) {
+      log(`Queue confirmation check error for ${job.id}: ${err.message}`);
+    }
+  }
+
+  if (queueChanged) {
+    saveQueue(queue);
+  }
+
+  if (proverBusy) return;
+
+  // 2. Pick next eligible queued job
   const nextJob = queue.find((j) => {
-    if (j.status !== 'queued' || now < j.executeAfter) return false;
-    const tierId = j.tier || resolveNoteTier(decryptQueueNote(j.note, relayerKey.toBase58()));
-    const t = tiers[tierId];
-    return t.circuitReady && Number(t.nextIndex || 0) >= j.minPoolDeposits;
+    if (j.status !== 'queued' || now < j.executeAfter || !j.note) return false;
+    try {
+      const tierId = j.tier || resolveNoteTier(decryptQueueNote(j.note, relayerKey.toBase58()));
+      const t = tiers[tierId];
+      const unspentCount = Math.max(0, Number(t.nextIndex || 0) - t.nullifiers.length);
+      return t.circuitReady && unspentCount >= j.minPoolDeposits;
+    } catch {
+      return false;
+    }
   });
-  if (!nextJob || !nextJob.note) return;
-  const decryptedNote = decryptQueueNote(nextJob.note, relayerKey.toBase58());
+  if (!nextJob || !nextJob.note || !nextJob.recipientAddress) return;
+
+  let decryptedNote: any;
+  try {
+    decryptedNote = decryptQueueNote(nextJob.note, relayerKey.toBase58());
+  } catch (err: any) {
+    nextJob.status = 'failed';
+    nextJob.error = `Queue note decryption failed: ${err.message}`;
+    saveQueue(queue);
+    return;
+  }
 
   const tierId = nextJob.tier || resolveNoteTier(decryptedNote);
   nextJob.status = 'proving';
   saveQueue(queue);
 
   try {
-    const hash = await executeRelayedWithdrawal(decryptedNote, nextJob.recipientAddress, tierId);
+    const { txHash, nullifier } = await executeRelayedWithdrawal(
+      decryptedNote,
+      nextJob.recipientAddress,
+      tierId
+    );
     const updated = loadQueue().map((item) =>
       item.id === nextJob.id
-        ? { ...item, status: 'completed' as const, txHash: hash, note: undefined }
+        ? {
+            ...item,
+            status: 'broadcast' as const,
+            txHash,
+            nullifier,
+            broadcastAt: Date.now(),
+            attempts: item.attempts || 1,
+            error: undefined,
+          }
         : item
     );
     saveQueue(updated);
   } catch (err: any) {
+    const attempts = (nextJob.attempts || 0) + 1;
+    const retryable = attempts < MAX_QUEUE_ATTEMPTS;
     const updated = loadQueue().map((item) =>
       item.id === nextJob.id
-        ? { ...item, status: 'failed' as const, error: err?.message || 'Queue execution failed' }
+        ? {
+            ...item,
+            status: retryable ? ('queued' as const) : ('failed' as const),
+            attempts,
+            executeAfter: retryable ? Date.now() + 30_000 : item.executeAfter,
+            error: err?.message || 'Queue execution failed',
+          }
         : item
     );
     saveQueue(updated);
   }
 }
 
-syncAllTiers();
-setInterval(syncAllTiers, 60000);
-setInterval(processWithdrawalQueue, 10000);
+syncAllTiers().catch((err) => log(`Initial sync error: ${err.message}`));
+setInterval(() => {
+  syncAllTiers().catch((err) => log(`Periodic sync error: ${err.message}`));
+}, 60000);
+setInterval(() => {
+  processWithdrawalQueue().catch((err) => log(`Queue processor error: ${err.message}`));
+}, 10000);
 
-function readBody(req: http.IncomingMessage): Promise<string> {
+function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
   return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', (chunk) => (data += chunk));
+    let received = 0;
+    req.setTimeout(15000, () => {
+      req.destroy(new Error('Request body read timed out'));
+    });
+    req.on('data', (chunk: Buffer | string) => {
+      received += Buffer.byteLength(chunk);
+      if (received > maxBytes) {
+        req.destroy(new Error(`Request payload exceeds ${maxBytes} bytes`));
+        return;
+      }
+      data += chunk;
+    });
     req.on('end', () => resolve(data));
     req.on('error', reject);
   });
 }
 
+function securityHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    ...extra,
+  };
+}
+
 function sendJson(res: http.ServerResponse, status: number, payload: unknown) {
-  res.writeHead(status, {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  });
+  res.writeHead(
+    status,
+    securityHeaders({
+      'Content-Type': 'application/json',
+    })
+  );
   res.end(JSON.stringify(payload));
 }
 
@@ -603,11 +807,18 @@ function serveStatic(reqUrl: string, res: http.ServerResponse) {
     filePath = path.join(DIST_DIR, 'index.html');
   }
   const ext = path.extname(filePath);
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+  res.writeHead(
+    200,
+    securityHeaders({
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    })
+  );
   fs.createReadStream(filePath).pipe(res);
 }
 
 function serializeTier(t: TierRuntime) {
+  const totalDeposits = Number(t.nextIndex || 0);
+  const unspentCount = Math.max(0, totalDeposits - t.nullifiers.length);
   return {
     tier: t.tier,
     label: t.label,
@@ -620,6 +831,7 @@ function serializeTier(t: TierRuntime) {
     zkAppAddress: t.zkAppAddress ? t.zkAppAddress.toBase58() : '',
     poolBalance: t.poolBalance,
     nextIndex: t.nextIndex,
+    unspentCount,
     treeSynced: t.treeSynced,
     rpcError: t.rpcError,
   };
@@ -635,10 +847,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/info' && req.method === 'GET') {
-      const sanitizedQueue = loadQueue().map(({ note: _n, ...rest }) => ({
-        ...rest,
-        tier: rest.tier || '10',
-      }));
+      const sanitizedQueue = loadQueue().map(
+        ({ note: _n, leafIndex: _l, recipientAddress: _r, nullifier: _u, ...rest }) => ({
+          ...rest,
+          tier: rest.tier || '10',
+        })
+      );
       return sendJson(res, 200, {
         proverStatus,
         proverBusy,
@@ -658,13 +872,43 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Invalid note JSON format.' });
       }
       const tierId = resolveNoteTier(note, tier);
+      const t = tiers[tierId];
+      if (!t.deployed || !t.zkApp || !t.zkAppAddress) {
+        return sendJson(res, 400, { error: `${t.label} pool is not deployed.` });
+      }
+
+      const leafIdx = Number(note.leafIndex);
+      if (!Number.isInteger(leafIdx) || leafIdx < 0) {
+        return sendJson(res, 400, { error: 'Invalid leafIndex in note.' });
+      }
+
       const commitment = Poseidon.hash([
         Field(note.secret),
         Field(note.nullifierSecret),
       ]).toString();
 
+      await syncTierState(tierId);
+      const count = Number(t.nextIndex || 0);
+      if (leafIdx >= count) {
+        return sendJson(res, 400, {
+          error: `Leaf #${leafIdx} exceeds on-chain deposit count (${count}) for ${t.label}.`,
+        });
+      }
+
+      const candidateCommitments = [...t.commitments];
+      candidateCommitments[leafIdx] = commitment;
+      const rootMatches = computeTreeRoot(candidateCommitments, count)
+        .equals(t.zkApp.commitmentsRoot.get())
+        .toBoolean();
+
+      if (!rootMatches && candidateCommitments.filter(Boolean).length === count) {
+        return sendJson(res, 400, {
+          error: `Note commitment does not match on-chain Merkle root for ${t.label} leaf #${leafIdx}.`,
+        });
+      }
+
       const ledger = loadTierLedger(tierId);
-      ledger.commitments[String(note.leafIndex)] = commitment;
+      ledger.commitments[String(leafIdx)] = commitment;
       saveTierLedger(tierId, ledger);
 
       const synced = await syncTierState(tierId);
@@ -745,7 +989,7 @@ const server = http.createServer(async (req, res) => {
           }
         );
 
-        setProverStatus(`Step 3/3 (${t.label}): Generating Pickles ZK deposit proof on Pi 4 (~60-90s)...`);
+        setProverStatus(`Step 3/3 (${t.label}): Generating Pickles ZK deposit proof (~60-90s)...`);
         await tx.prove();
 
         return sendJson(res, 200, {
@@ -770,8 +1014,8 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/relay-withdraw' && req.method === 'POST') {
       const { note, recipientAddress, tier } = JSON.parse(await readBody(req));
       const tierId = resolveNoteTier(note, tier);
-      const hash = await executeRelayedWithdrawal(note, recipientAddress, tierId);
-      return sendJson(res, 200, { hash, tier: tierId });
+      const { txHash } = await executeRelayedWithdrawal(note, recipientAddress, tierId);
+      return sendJson(res, 200, { hash: txHash, tier: tierId });
     }
 
     if (url.pathname === '/api/queue-withdraw' && req.method === 'POST') {
@@ -779,21 +1023,24 @@ const server = http.createServer(async (req, res) => {
         await readBody(req)
       );
       const tierId = resolveNoteTier(note, tier);
-      await prepareWithdrawal(note, recipientAddress, tierId);
+      const prep = await prepareWithdrawal(note, recipientAddress, tierId);
 
       const minWaitMs = 15_000;
       const maxWaitMs = Math.max(minWaitMs, Number(maxDelaySeconds || 60) * 1000);
-      const randomWaitMs = Math.floor(minWaitMs + Math.random() * (maxWaitMs - minWaitMs));
+      const span = Math.max(1, maxWaitMs - minWaitMs);
+      const randomWaitMs = minWaitMs + crypto.randomInt(0, span + 1);
 
       const job: QueuedWithdrawal = {
         id: `wd-${Date.now().toString(36)}`,
         tier: tierId,
         leafIndex: String(note.leafIndex),
         note: encryptQueueNote(note, relayerKey.toBase58()),
+        nullifier: prep.nullifier.toString(),
         recipientAddress: recipientAddress.trim(),
         executeAfter: Date.now() + randomWaitMs,
         minPoolDeposits: Math.max(1, Number(minPoolDeposits || 1)),
         status: 'queued',
+        attempts: 0,
         createdAt: new Date().toISOString(),
       };
 
@@ -813,31 +1060,35 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/inspect-note' && req.method === 'POST') {
       try {
-        const chunks: Buffer[] = [];
-        for await (const chunk of req) chunks.push(chunk);
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        const result = inspectNoteAgainstLedger(parsed?.note, 'pool-ledger.json');
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
+        const parsed = JSON.parse(await readBody(req));
+        const result = inspectNoteAgainstLedger(parsed?.note, LEDGER_FILE);
+        return sendJson(res, 200, result);
       } catch (err: any) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err?.message || 'Failed to inspect note' }));
+        return sendJson(res, 400, { error: err?.message || 'Failed to inspect note' });
       }
-      return;
     }
 
     if (url.pathname === '/api/clear-queue' && req.method === 'POST') {
       const current = loadQueue();
-      const filtered = current.filter((item: any) => item.status === 'queued' || item.status === 'proving');
+      const filtered = current.filter(
+        (item) => item.status === 'queued' || item.status === 'proving' || item.status === 'broadcast'
+      );
       saveQueue(filtered);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, cleared: current.length - filtered.length, queue: filtered }));
-      return;
+      const sanitized = filtered.map(
+        ({ note: _n, leafIndex: _l, recipientAddress: _r, nullifier: _u, ...rest }) => rest
+      );
+      return sendJson(res, 200, {
+        ok: true,
+        cleared: current.length - filtered.length,
+        queue: sanitized,
+      });
     }
 
     if (url.pathname === '/api/cancel-queue' && req.method === 'POST') {
       const { id } = JSON.parse(await readBody(req));
-      const updated = loadQueue().filter((q) => q.id !== id || q.status === 'proving');
+      const updated = loadQueue().filter(
+        (q) => q.id !== id || q.status === 'proving' || q.status === 'broadcast'
+      );
       saveQueue(updated);
       return sendJson(res, 200, { ok: true });
     }
