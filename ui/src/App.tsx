@@ -431,9 +431,39 @@ export default function App() {
     await refreshPool();
   }
 
+  const [resyncingLedger, setResyncingLedger] = useState(false);
+  const [resyncBanner, setResyncBanner] = useState('');
+
+  async function handleResyncLedger(tier?: TierId) {
+    setResyncingLedger(true);
+    setResyncBanner('');
+    try {
+      const r = await fetch('/api/resync-ledger', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tier: tier || 'all', force: true }),
+      });
+      const d = await r.json();
+      if (r.ok && d.ok) {
+        const tRes = d.results?.[selectedTier] || (Object.values(d.results || {})[0] as any);
+        setResyncBanner(
+          tRes?.treeSynced
+            ? `Synced (${tRes.deposits} deposits, ${tRes.nullifiers} spent)`
+            : tRes?.rpcError || 'Archive sync incomplete'
+        );
+        await refreshPool();
+      } else {
+        setResyncBanner(d?.error || 'Resync failed');
+      }
+    } catch (e: any) {
+      setResyncBanner(e?.message || 'Network error');
+    } finally {
+      setResyncingLedger(false);
+    }
+  }
+
   const circuitReady = Boolean(activePool?.circuitReady);
-  const totalDeposits = Number(activePool?.nextIndex || 0);
-  const crowdCount = typeof activePool?.unspentCount === 'number' ? activePool.unspentCount : totalDeposits;
+  const crowdCount = Number(activePool?.nextIndex || 0);
   const crowdLabel =
     crowdCount >= 10
       ? 'Strong Crowd'
@@ -499,7 +529,26 @@ export default function App() {
         </div>
         <div className="stat-card">
           <label>Anonymity Set ({selectedTier} MINA)</label>
-          <strong>{crowdCount} Unspent ({totalDeposits} Total)</strong>
+          <strong>{crowdCount} Deposits</strong>
+          <div style={{ marginTop: '0.45rem', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              disabled={resyncingLedger}
+              onClick={() => handleResyncLedger(selectedTier)}
+              style={{
+                padding: '0.22rem 0.6rem',
+                fontSize: '0.75rem',
+                borderRadius: '6px',
+                border: '1px solid rgba(255,255,255,0.22)',
+                background: 'rgba(255,255,255,0.08)',
+                color: '#e2e8f0',
+                cursor: resyncingLedger ? 'wait' : 'pointer',
+              }}
+            >
+              {resyncingLedger ? 'Syncing GraphQL...' : 'Resync Ledger'}
+            </button>
+            {resyncBanner && <span style={{ fontSize: '0.75rem', color: '#94a3b8' }}>{resyncBanner}</span>}
+          </div>
           <span className={`badge ${crowdCount >= 3 ? 'good' : 'warn'}`}>{crowdLabel}</span>
         </div>
         <div className="stat-card">
@@ -551,6 +600,24 @@ export default function App() {
             {activePool.treeSynced === false && (
               <div className="warning-box">
                 <strong>Merkle Ledger Sync Required ({crowdCount} on-chain deposits):</strong>
+                <div style={{ margin: '0.4rem 0' }}>
+                  <button
+                    type="button"
+                    disabled={resyncingLedger}
+                    onClick={() => handleResyncLedger(selectedTier)}
+                    style={{
+                      padding: '0.3rem 0.7rem',
+                      fontSize: '0.8rem',
+                      borderRadius: '6px',
+                      border: '1px solid rgba(251,191,36,0.5)',
+                      background: 'rgba(251,191,36,0.15)',
+                      color: '#fde68a',
+                      cursor: resyncingLedger ? 'wait' : 'pointer',
+                    }}
+                  >
+                    {resyncingLedger ? 'Resyncing from Devnet Archive...' : 'Resync from Devnet GraphQL'}
+                  </button>
+                </div>
                 <span>
                   Select your existing <code>mina-shield-note-*.json</code> file(s) to sync the local Merkle tree:
                 </span>
