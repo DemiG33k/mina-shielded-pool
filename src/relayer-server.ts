@@ -45,7 +45,7 @@ const RPC_ENDPOINTS = [
   'https://api.minascan.io/node/devnet/v1/graphql',
 ];
 const ARCHIVE_ENDPOINTS = [
-  'https://mina-devnet-graphql.aurowallet.com/graphql',
+  'https://mina-devnet-archive.aurowallet.com/graphql',
   'https://api.minascan.io/archive/devnet/v1/graphql',
 ];
 const RELAYER_FEE_NANOMINA = '1200000000';
@@ -391,7 +391,102 @@ function computeNullifierRoot(nullifiers: string[]): Field {
   return map.getRoot();
 }
 
-async function syncTierState(tierId: TierId): Promise<TierRuntime> {
+async function queryArchiveGraphQLEvents(
+  zkAppAddress: string,
+  archiveUrl: string
+): Promise<{ commitments: string[]; nullifiers: string[] }> {
+  const query = `
+    query GetPoolEvents($address: String!) {
+      events(input: { address: $address }) {
+        blockInfo { height }
+        eventData {
+          transactionInfo { status }
+          data
+        }
+      }
+    }
+  `;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const resp = await fetch(archiveUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, variables: { address: zkAppAddress } }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const json: any = await resp.json();
+    if (Array.isArray(json?.errors) && json.errors.length > 0) {
+      throw new Error(json.errors[0]?.message || 'GraphQL error');
+    }
+    const blocks = Array.isArray(json?.data?.events) ? [...json.data.events] : [];
+    blocks.sort((a: any, b: any) => Number(a?.blockInfo?.height || 0) - Number(b?.blockInfo?.height || 0));
+    const commitments: string[] = [];
+    const nullifiers: string[] = [];
+    for (const blk of blocks) {
+      for (const ev of Array.isArray(blk?.eventData) ? blk.eventData : []) {
+        const status = String(ev?.transactionInfo?.status || 'APPLIED').toUpperCase();
+        if (status !== 'APPLIED') continue;
+        const data = Array.isArray(ev?.data) ? ev.data : [];
+        if (data.length >= 2 && String(data[0]) === '0') commitments.push(String(data[1]));
+        else if (data.length >= 2 && String(data[0]) === '1') nullifiers.push(String(data[1]));
+      }
+    }
+    return { commitments, nullifiers };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchArchivePoolEvents(
+  t: TierRuntime,
+  tierId: TierId,
+  expectedCount: number,
+  onChainRoot: Field,
+  onChainNullifiersRoot: Field
+): Promise<{ commitments: string[]; nullifiers: string[]; source: string }> {
+  let bestCommitments: string[] = [];
+  let bestNullifiers: string[] = [];
+  let source = 'none';
+  for (const archiveUrl of ARCHIVE_ENDPOINTS) {
+    try {
+      setNetwork(RPC_ENDPOINTS[0], archiveUrl);
+      const rawEvents = await withTimeout(t.zkApp!.fetchEvents(), 12000, `fetchEvents(${tierId})`);
+      rawEvents.sort((a: any, b: any) => Number(a.blockHeight) - Number(b.blockHeight));
+      const cList: string[] = [];
+      const nList: string[] = [];
+      for (const ev of rawEvents) {
+        const raw = ev.event.data as unknown;
+        const fieldVal = (Array.isArray(raw) ? raw[0] : raw) as { toString(): string };
+        if (ev.type === 'deposit') cList.push(fieldVal.toString());
+        if (ev.type === 'withdrawal') nList.push(fieldVal.toString());
+      }
+      if (cList.length > bestCommitments.length) bestCommitments = cList;
+      if (nList.length > bestNullifiers.length) bestNullifiers = nList;
+      if (
+        (expectedCount === 0 || computeTreeRoot(cList, expectedCount).equals(onChainRoot).toBoolean()) &&
+        computeNullifierRoot(nList).equals(onChainNullifiersRoot).toBoolean()
+      ) {
+        return { commitments: cList, nullifiers: nList, source: 'o1js-fetchEvents' };
+      }
+    } catch {}
+    try {
+      const gql = await queryArchiveGraphQLEvents(t.zkAppAddress!.toBase58(), archiveUrl);
+      if (gql.commitments.length > bestCommitments.length) bestCommitments = gql.commitments;
+      if (gql.nullifiers.length > bestNullifiers.length) bestNullifiers = gql.nullifiers;
+      if (
+        (expectedCount === 0 || computeTreeRoot(gql.commitments, expectedCount).equals(onChainRoot).toBoolean()) &&
+        computeNullifierRoot(gql.nullifiers).equals(onChainNullifiersRoot).toBoolean()
+      ) {
+        return { commitments: gql.commitments, nullifiers: gql.nullifiers, source: 'graphql-archive' };
+      }
+    } catch {}
+  }
+  return { commitments: bestCommitments, nullifiers: bestNullifiers, source };
+}
+
+async function syncTierState(tierId: TierId, forceArchiveRebuild = false): Promise<TierRuntime> {
   const t = tiers[tierId];
   if (!t.deployed || !t.zkAppAddress || !t.zkApp) return t;
 
@@ -437,49 +532,41 @@ async function syncTierState(tierId: TierId): Promise<TierRuntime> {
     const localCommitments: string[] = [];
     if (!forceArchiveRebuild) {
       for (let i = 0; i < count; i++) {
-        if (ledger.commitments[String(i)]) {
-          localCommitments[i] = ledger.commitments[String(i)];
-        }
+        if (ledger.commitments[String(i)]) localCommitments[i] = ledger.commitments[String(i)];
       }
     }
 
-    let treeSynced = computeTreeRoot(localCommitments, count).equals(onChainCommitmentsRoot).toBoolean();
-    let nullifierSynced = computeNullifierRoot(ledger.nullifiers).equals(onChainNullifiersRoot).toBoolean();
+    let treeSynced = !forceArchiveRebuild && computeTreeRoot(localCommitments, count).equals(onChainCommitmentsRoot).toBoolean();
+    let nullifierSynced = !forceArchiveRebuild && computeNullifierRoot(ledger.nullifiers).equals(onChainNullifiersRoot).toBoolean();
 
-    if ((!treeSynced || !nullifierSynced) && count > 0) {
-      for (const archiveUrl of ARCHIVE_ENDPOINTS) {
-        try {
-          setNetwork(RPC_ENDPOINTS[0], archiveUrl);
-          const rawEvents = await withTimeout(t.zkApp.fetchEvents(), 12000, `fetchEvents(${tierId})`);
-          rawEvents.sort((a: any, b: any) => Number(a.blockHeight) - Number(b.blockHeight));
-          const archiveCommitments: string[] = [];
-          const archiveNullifiers: string[] = [];
-          for (const ev of rawEvents) {
-            const raw = ev.event.data as unknown;
-            const fieldVal = (Array.isArray(raw) ? raw[0] : raw) as { toString(): string };
-            if (ev.type === 'deposit') archiveCommitments.push(fieldVal.toString());
-            if (ev.type === 'withdrawal') archiveNullifiers.push(fieldVal.toString());
-          }
-          for (let i = 0; i < count; i++) {
-            if (archiveCommitments[i] && ledger.commitments[String(i)] !== archiveCommitments[i]) {
-              localCommitments[i] = archiveCommitments[i];
-              ledger.commitments[String(i)] = archiveCommitments[i];
-              if (ledger.pending?.[String(i)]) delete ledger.pending[String(i)];
-              ledgerChanged = true;
-            }
-          }
-          if (archiveNullifiers.length > 0) {
-            const merged = Array.from(new Set([...ledger.nullifiers, ...archiveNullifiers]));
-            if (merged.length !== ledger.nullifiers.length) {
-              ledger.nullifiers = merged;
-              ledgerChanged = true;
-            }
-          }
-          treeSynced = computeTreeRoot(localCommitments, count).equals(onChainCommitmentsRoot).toBoolean();
-          nullifierSynced = computeNullifierRoot(ledger.nullifiers).equals(onChainNullifiersRoot).toBoolean();
-          if (treeSynced && nullifierSynced) break;
-        } catch {}
+    if (!treeSynced || !nullifierSynced || forceArchiveRebuild) {
+      const archiveData = await fetchArchivePoolEvents(t, tierId, count, onChainCommitmentsRoot, onChainNullifiersRoot);
+      const archiveMatches =
+        (count === 0 || computeTreeRoot(archiveData.commitments, count).equals(onChainCommitmentsRoot).toBoolean()) &&
+        computeNullifierRoot(archiveData.nullifiers).equals(onChainNullifiersRoot).toBoolean();
+
+      if (forceArchiveRebuild && archiveMatches) {
+        ledger.commitments = {};
+        ledger.nullifiers = [];
+        ledgerChanged = true;
       }
+      for (let i = 0; i < count; i++) {
+        if (archiveData.commitments[i] && ledger.commitments[String(i)] !== archiveData.commitments[i]) {
+          localCommitments[i] = archiveData.commitments[i];
+          ledger.commitments[String(i)] = archiveData.commitments[i];
+          if (ledger.pending?.[String(i)]) delete ledger.pending[String(i)];
+          ledgerChanged = true;
+        }
+      }
+      if (archiveData.nullifiers.length > 0) {
+        const merged = Array.from(new Set([...ledger.nullifiers, ...archiveData.nullifiers]));
+        if (merged.length !== ledger.nullifiers.length) {
+          ledger.nullifiers = merged;
+          ledgerChanged = true;
+        }
+      }
+      treeSynced = computeTreeRoot(localCommitments, count).equals(onChainCommitmentsRoot).toBoolean();
+      nullifierSynced = computeNullifierRoot(ledger.nullifiers).equals(onChainNullifiersRoot).toBoolean();
     }
 
     if (ledgerChanged) saveTierLedger(tierId, ledger);
@@ -857,14 +944,12 @@ const server = http.createServer(async (req, res) => {
         const raw = await readBody(req);
         if (raw) body = JSON.parse(raw);
       } catch {}
-
       const force = body?.force !== false;
       const requestedTier = body?.tier;
       const targetTiers: TierId[] =
         requestedTier === '10' || requestedTier === '100'
           ? [requestedTier]
           : (['10', '100'] as TierId[]).filter((id) => tiers[id].deployed);
-
       const results: Record<string, any> = {};
       for (const id of targetTiers) {
         const synced = await syncTierState(id, force);
@@ -876,7 +961,6 @@ const server = http.createServer(async (req, res) => {
           rpcError: synced.rpcError || null,
         };
       }
-
       return sendJson(res, 200, { ok: true, results });
     }
 
