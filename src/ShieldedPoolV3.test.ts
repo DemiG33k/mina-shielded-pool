@@ -137,7 +137,7 @@ describe('ShieldedPoolV3 Smart Contracts', () => {
 
     // Push 5 more deposits (#2..#6) so Deposit #1's root falls outside the 6-root window
     const expiredWitness1 = new PoolMerkleWitnessV3(tree.getWitness(1n));
-    for (let i = 2; i <= 6; i++) {
+    for (let i = 2; i <= 7; i++) {
       const cm = computeCommitmentV3(Field.random(), Field.random());
       const w = new PoolMerkleWitnessV3(tree.getWitness(BigInt(i)));
       const depTx = await Mina.transaction(userA, async () => {

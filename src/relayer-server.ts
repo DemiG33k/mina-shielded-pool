@@ -710,6 +710,15 @@ async function signAndBroadcastBlindTx(txJson: string, tierId: TierId): Promise<
   const relayerAcct = await fetchAccountWithFallback(relayerAddress, "fetchAccount(relayer-blind)");
   if (relayerAcct.error || !relayerAcct.account) throw new Error("Relayer account unreachable on Devnet.");
   tx.transaction.feePayer.body.nonce = relayerAcct.account.nonce;
+  tx.transaction.feePayer.lazyAuthorization = { kind: "lazy-signature" };
+  for (const au of tx.transaction.accountUpdates) {
+    if (
+      au.body.publicKey.equals(relayerAddress).toBoolean() &&
+      au.body.authorizationKind.isSigned.toBoolean()
+    ) {
+      au.lazyAuthorization = { kind: "lazy-signature" };
+    }
+  }
   tx.sign([relayerKey]);
   let txHash = "";
   const rpcErrors: string[] = [];
