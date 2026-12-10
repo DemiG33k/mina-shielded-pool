@@ -16,3 +16,7 @@ cache-100/
 pool-ledger.json*
 withdrawal-queue.json*
 *.bak
+cache-v3-10/
+cache-v3-100/
+pool-ledger-v3.json*
+withdrawal-queue-v3.json*

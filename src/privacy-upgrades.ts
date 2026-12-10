@@ -1,3 +1,4 @@
+import { computeCommitmentV3, computeNullifierV3 } from './ShieldedPoolV3.js';
 import crypto from 'crypto';
 import fs from 'fs';
 import { Field, Poseidon } from 'o1js';

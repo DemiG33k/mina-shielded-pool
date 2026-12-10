@@ -17,11 +17,13 @@ import {
   fetchAccount,
 } from 'o1js';
 import {
-  ShieldedPool,
-  ShieldedPool100,
-  PoolMerkleWitness,
+  ShieldedPoolV3,
+  ShieldedPool100V3,
+  PoolMerkleWitnessV3,
   TREE_HEIGHT,
-} from './ShieldedPool.js';
+  computeCommitmentV3,
+  computeNullifierV3,
+} from './ShieldedPoolV3.js';
 
 type TierId = '10' | '100';
 
@@ -49,8 +51,8 @@ const ARCHIVE_ENDPOINTS = [
   'https://api.minascan.io/archive/devnet/v1/graphql',
 ];
 const RELAYER_FEE_NANOMINA = '1200000000';
-const LEDGER_FILE = 'pool-ledger.json';
-const QUEUE_FILE = 'withdrawal-queue.json';
+const LEDGER_FILE = 'pool-ledger-v3.json';
+const QUEUE_FILE = 'withdrawal-queue-v3.json';
 
 function log(msg: string) {
   console.log(`[${new Date().toISOString()}] ${msg}`);
@@ -85,6 +87,8 @@ interface QueuedWithdrawal {
   id: string;
   tier?: TierId;
   leafIndex?: string;
+  blind?: boolean;
+  provedTxJson?: string;
   note?: any;
   nullifier?: string;
   recipientAddress?: string;
@@ -232,7 +236,8 @@ interface TierRuntime {
   netPayout: string;
   deployed: boolean;
   zkAppAddress: PublicKey | null;
-  zkApp: ShieldedPool | ShieldedPool100 | null;
+  zkApp: ShieldedPoolV3 | ShieldedPool100V3 | null;
+  recentRoots: string[];
   circuitReady: boolean;
   compileError: string;
   poolBalance: string;
@@ -243,11 +248,12 @@ interface TierRuntime {
   rpcError: string;
 }
 
-const deployed10 = JSON.parse(fs.readFileSync('zkapp-v2.json', 'utf8'));
+const deployed10 = JSON.parse(fs.readFileSync(fs.existsSync('zkapp-v3-10.json') ? 'zkapp-v3-10.json' : 'zkapp-v2.json', 'utf8'));
 const addr10 = PublicKey.fromBase58(deployed10.zkAppAddress);
 
-const deployed100 = fs.existsSync('zkapp-100.json')
-  ? JSON.parse(fs.readFileSync('zkapp-100.json', 'utf8'))
+const deployed100File = fs.existsSync('zkapp-v3-100.json') ? 'zkapp-v3-100.json' : 'zkapp-100.json';
+const deployed100 = fs.existsSync(deployed100File)
+  ? JSON.parse(fs.readFileSync(deployed100File, 'utf8'))
   : null;
 const addr100 = deployed100?.zkAppAddress
   ? PublicKey.fromBase58(deployed100.zkAppAddress)
@@ -261,7 +267,7 @@ const tiers: Record<TierId, TierRuntime> = {
     netPayout: '8.8',
     deployed: true,
     zkAppAddress: addr10,
-    zkApp: new ShieldedPool(addr10),
+    zkApp: new ShieldedPoolV3(addr10),
     circuitReady: false,
     compileError: '',
     poolBalance: '0',
@@ -269,6 +275,7 @@ const tiers: Record<TierId, TierRuntime> = {
     commitments: [],
     nullifiers: [],
     treeSynced: true,
+    recentRoots: [],
     rpcError: '',
   },
   '100': {
@@ -278,7 +285,7 @@ const tiers: Record<TierId, TierRuntime> = {
     netPayout: '98.8',
     deployed: Boolean(addr100),
     zkAppAddress: addr100,
-    zkApp: addr100 ? new ShieldedPool100(addr100) : null,
+    zkApp: addr100 ? new ShieldedPool100V3(addr100) : null,
     circuitReady: false,
     compileError: '',
     poolBalance: '0',
@@ -286,6 +293,7 @@ const tiers: Record<TierId, TierRuntime> = {
     commitments: [],
     nullifiers: [],
     treeSynced: true,
+    recentRoots: [],
     rpcError: addr100 ? '' : 'Not deployed yet',
   },
 };
@@ -344,9 +352,9 @@ function setProverStatus(status: string) {
 async function initCircuits() {
   await configureOutboundProxy();
   try {
-    fs.mkdirSync('./cache', { recursive: true });
+    fs.mkdirSync('./cache-v3-10', { recursive: true });
     setProverStatus('Loading 10 MINA ZK circuit from ./cache...');
-    await ShieldedPool.compile({ cache: Cache.FileSystem('./cache') });
+    await ShieldedPoolV3.compile({ cache: Cache.FileSystem('./cache-v3-10') });
     tiers['10'].circuitReady = true;
     log('10 MINA circuit ready');
   } catch (err: any) {
@@ -356,9 +364,9 @@ async function initCircuits() {
 
   if (tiers['100'].deployed) {
     try {
-      fs.mkdirSync('./cache-100', { recursive: true });
+      fs.mkdirSync('./cache-v3-100', { recursive: true });
       setProverStatus('Loading 100 MINA ZK circuit from ./cache-100...');
-      await ShieldedPool100.compile({ cache: Cache.FileSystem('./cache-100') });
+      await ShieldedPool100V3.compile({ cache: Cache.FileSystem('./cache-v3-100') });
       tiers['100'].circuitReady = true;
       log('100 MINA circuit ready');
     } catch (err: any) {
@@ -570,6 +578,7 @@ async function syncTierState(tierId: TierId, forceArchiveRebuild = false): Promi
 
     t.poolBalance = poolBalance;
     t.nextIndex = nextIndex;
+    t.recentRoots = [t.zkApp.commitmentsRoot.get().toString(), t.zkApp.prevRoot1.get().toString(), t.zkApp.prevRoot2.get().toString(), t.zkApp.prevRoot3.get().toString(), t.zkApp.prevRoot4.get().toString(), t.zkApp.prevRoot5.get().toString()];
     t.commitments = localCommitments;
     t.nullifiers = [...ledger.nullifiers];
     t.treeSynced = treeSynced && nullifierSynced;
@@ -610,7 +619,7 @@ async function prepareWithdrawal(note: any, recipientAddress: string, tierId: Ti
 
   const secret = Field(note.secret);
   const nullifierSecret = Field(note.nullifierSecret);
-  const computedCommitment = Poseidon.hash([secret, nullifierSecret]);
+  const computedCommitment = computeCommitmentV3(secret, nullifierSecret);
 
   const tree = new MerkleTree(TREE_HEIGHT);
   for (let i = 0; i < onChainCount; i++) {
@@ -631,8 +640,8 @@ async function prepareWithdrawal(note: any, recipientAddress: string, tierId: Ti
   const nullifierMap = new MerkleMap();
   synced.nullifiers.forEach((n) => nullifierMap.set(Field(n), Field(1)));
 
-  const nullifier = Poseidon.hash([nullifierSecret]);
-  const membershipWitness = new PoolMerkleWitness(tree.getWitness(BigInt(leafIdxNum)));
+  const nullifier = computeNullifierV3(nullifierSecret);
+  const membershipWitness = new PoolMerkleWitnessV3(tree.getWitness(BigInt(leafIdxNum)));
   const nullifierWitness = nullifierMap.getWitness(nullifier);
 
   const [expectedNullifierRoot] = nullifierWitness.computeRootAndKey(Field(0));
@@ -650,6 +659,70 @@ async function prepareWithdrawal(note: any, recipientAddress: string, tierId: Ti
     membershipWitness,
     nullifierWitness,
   };
+}
+
+
+function validateBlindWithdrawalTx(txJson: string, tierId: TierId): { tx: any; nullifier: string } {
+  const t = tiers[tierId];
+  if (!t.deployed || !t.zkAppAddress) throw new Error(`${t.label} v3 pool not deployed.`);
+  const parsed = typeof txJson === "string" ? JSON.parse(txJson) : txJson;
+  const relayerB58 = relayerAddress.toBase58();
+  const zkAppB58 = t.zkAppAddress.toBase58();
+  if (parsed?.feePayer?.body?.publicKey !== relayerB58) throw new Error("Invalid feePayer public key on blind tx.");
+  if (BigInt(parsed?.feePayer?.body?.fee || "0") > 250_000_000n) throw new Error("Gas fee exceeds 0.25 MINA limit.");
+  const updates = Array.isArray(parsed?.accountUpdates) ? parsed.accountUpdates : [];
+  const zkUpdate = updates.find((u: any) => u?.body?.publicKey === zkAppB58);
+  if (!zkUpdate || !zkUpdate?.authorization?.proof) throw new Error("Missing or unproved zkApp withdrawal update.");
+  const expectedDenom = BigInt(t.denomination);
+  const expectedFee = BigInt(RELAYER_FEE_NANOMINA);
+  const expectedPayout = expectedDenom - expectedFee;
+  const zkDelta = BigInt(zkUpdate.body.balanceChange.magnitude) * (zkUpdate.body.balanceChange.sgn === "Negative" ? -1n : 1n);
+  if (zkDelta !== -expectedDenom) throw new Error("zkApp withdrawal amount mismatch.");
+  let relayerNet = 0n;
+  let recipientFound = false;
+  for (const u of updates) {
+    const pk = u?.body?.publicKey;
+    const delta = BigInt(u?.body?.balanceChange?.magnitude || "0") * (u?.body?.balanceChange?.sgn === "Negative" ? -1n : 1n);
+    if (pk === relayerB58) {
+      const isSigned = u?.body?.authorizationKind?.isSigned === true;
+      if (isSigned) {
+        if (delta !== -1_000_000_000n || u?.body?.incrementNonce) throw new Error("Unsafe signed relayer AccountUpdate.");
+      } else if (u?.body?.useFullCommitment) {
+        throw new Error("Unsafe unsigned relayer AccountUpdate flags.");
+      }
+      relayerNet += delta;
+    } else if (pk !== zkAppB58) {
+      if (delta === expectedPayout && u?.body?.authorizationKind?.isSigned !== true) recipientFound = true;
+      else if (delta !== 0n) throw new Error("Unexpected recipient payout amount or authorization.");
+    }
+  }
+  if (!recipientFound) throw new Error("Missing valid recipient payout update.");
+  if (relayerNet !== expectedFee && relayerNet !== expectedFee - 1_000_000_000n) {
+    throw new Error(`Relayer fee compensation mismatch (net=${relayerNet.toString()}).`);
+  }
+  const events = Array.isArray(zkUpdate?.body?.events) ? zkUpdate.body.events : [];
+  const wdEv = events.find((e: any) => Array.isArray(e) && e.length >= 2 && String(e[0]) === "1");
+  return { tx: Mina.Transaction.fromJSON(parsed), nullifier: wdEv ? String(wdEv[1]) : "" };
+}
+
+async function signAndBroadcastBlindTx(txJson: string, tierId: TierId): Promise<{ txHash: string; nullifier: string }> {
+  const { tx, nullifier } = validateBlindWithdrawalTx(txJson, tierId);
+  const relayerAcct = await fetchAccountWithFallback(relayerAddress, "fetchAccount(relayer-blind)");
+  if (relayerAcct.error || !relayerAcct.account) throw new Error("Relayer account unreachable on Devnet.");
+  tx.transaction.feePayer.body.nonce = relayerAcct.account.nonce;
+  tx.sign([relayerKey]);
+  let txHash = "";
+  const rpcErrors: string[] = [];
+  for (const rpcUrl of RPC_ENDPOINTS) {
+    try {
+      setNetwork(rpcUrl);
+      const sentTx: any = await withTimeout(tx.send(), 45000, `blind-tx.send(${rpcUrl})`);
+      if (sentTx?.hash) { txHash = sentTx.hash; log(`Blind ${tierId} MINA withdrawal broadcast: ${txHash}`); break; }
+      if (sentTx?.errors?.length) rpcErrors.push(`${rpcUrl}: ${JSON.stringify(sentTx.errors)}`);
+    } catch (e: any) { rpcErrors.push(`${rpcUrl}: ${e.message}`); }
+  }
+  if (!txHash) throw new Error(`Blind broadcast failed -> ${rpcErrors.join(" | ")}`);
+  return { txHash, nullifier };
 }
 
 async function executeRelayedWithdrawal(
@@ -730,12 +803,11 @@ async function processWithdrawalQueue() {
 
   // 1. Check confirmation status for any broadcast jobs before purging notes or adding nullifiers
   for (const job of queue) {
-    if (job.status !== 'broadcast' || !job.note) continue;
+    if (job.status !== 'broadcast' || (!job.note && !job.blind)) continue;
     try {
-      const decryptedNote = decryptQueueNote(job.note, relayerKey.toBase58());
+      const decryptedNote = job.blind ? null : decryptQueueNote(job.note, relayerKey.toBase58());
       const tierId = job.tier || resolveNoteTier(decryptedNote);
-      const nullifier =
-        job.nullifier || Poseidon.hash([Field(decryptedNote.nullifierSecret)]).toString();
+      const nullifier = job.nullifier || (decryptedNote ? computeNullifierV3(Field(decryptedNote.nullifierSecret)).toString() : "");
       const synced = await syncTierState(tierId);
 
       if (synced.nullifiers.includes(nullifier)) {
@@ -746,6 +818,7 @@ async function processWithdrawalQueue() {
         }
         job.status = 'completed';
         job.note = undefined;
+        job.provedTxJson = undefined;
         job.leafIndex = undefined;
         job.recipientAddress = undefined;
         job.error = undefined;
@@ -778,38 +851,28 @@ async function processWithdrawalQueue() {
 
   // 2. Pick next eligible queued job
   const nextJob = queue.find((j) => {
-    if (j.status !== 'queued' || now < j.executeAfter || !j.note) return false;
+    if (j.status !== 'queued' || now < j.executeAfter || (!j.note && !j.provedTxJson)) return false;
     try {
-      const tierId = j.tier || resolveNoteTier(decryptQueueNote(j.note, relayerKey.toBase58()));
+      const tierId = j.tier || (j.note ? resolveNoteTier(decryptQueueNote(j.note, relayerKey.toBase58())) : '10');
       const t = tiers[tierId];
       const unspentCount = Math.max(0, Number(t.nextIndex || 0) - t.nullifiers.length);
-      return t.circuitReady && unspentCount >= j.minPoolDeposits;
-    } catch {
-      return false;
-    }
+      return (j.blind || t.circuitReady) && unspentCount >= j.minPoolDeposits;
+    } catch { return false; }
   });
-  if (!nextJob || !nextJob.note || !nextJob.recipientAddress) return;
+  if (!nextJob || (!nextJob.blind && (!nextJob.note || !nextJob.recipientAddress))) return;
 
-  let decryptedNote: any;
-  try {
-    decryptedNote = decryptQueueNote(nextJob.note, relayerKey.toBase58());
-  } catch (err: any) {
-    nextJob.status = 'failed';
-    nextJob.error = `Queue note decryption failed: ${err.message}`;
-    saveQueue(queue);
-    return;
+  let decryptedNote: any = null;
+  if (!nextJob.blind) {
+    try { decryptedNote = decryptQueueNote(nextJob.note, relayerKey.toBase58()); } catch (err: any) {
+      nextJob.status = 'failed'; nextJob.error = `Queue note decryption failed: ${err.message}`; saveQueue(queue); return;
+    }
   }
-
   const tierId = nextJob.tier || resolveNoteTier(decryptedNote);
-  nextJob.status = 'proving';
-  saveQueue(queue);
-
+  nextJob.status = 'proving'; saveQueue(queue);
   try {
-    const { txHash, nullifier } = await executeRelayedWithdrawal(
-      decryptedNote,
-      nextJob.recipientAddress,
-      tierId
-    );
+    const { txHash, nullifier } = nextJob.blind && nextJob.provedTxJson
+      ? await signAndBroadcastBlindTx(nextJob.provedTxJson, tierId)
+      : await executeRelayedWithdrawal(decryptedNote, nextJob.recipientAddress!, tierId);
     const updated = loadQueue().map((item) =>
       item.id === nextJob.id
         ? {
@@ -875,6 +938,8 @@ function securityHeaders(extra: Record<string, string> = {}): Record<string, str
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'no-referrer',
+    'Cross-Origin-Opener-Policy': 'same-origin',
+    'Cross-Origin-Embedder-Policy': 'require-corp',
     ...extra,
   };
 }
@@ -918,6 +983,7 @@ function serializeTier(t: TierRuntime) {
     circuitReady: t.circuitReady,
     compileError: t.compileError,
     zkAppAddress: t.zkAppAddress ? t.zkAppAddress.toBase58() : '',
+    recentRoots: t.recentRoots,
     poolBalance: t.poolBalance,
     nextIndex: t.nextIndex,
     unspentCount,
@@ -1089,8 +1155,8 @@ const server = http.createServer(async (req, res) => {
         const leafIndex = BigInt(synced.nextIndex);
         const secret = Field.random();
         const nullifierSecret = Field.random();
-        const commitment = Poseidon.hash([secret, nullifierSecret]);
-        const witness = new PoolMerkleWitness(tree.getWitness(leafIndex));
+        const commitment = computeCommitmentV3(secret, nullifierSecret);
+        const witness = new PoolMerkleWitnessV3(tree.getWitness(leafIndex));
 
         const ledger = loadTierLedger(tierId);
         ledger.pending = ledger.pending || {};
@@ -1124,6 +1190,46 @@ const server = http.createServer(async (req, res) => {
         proverBusy = false;
         setProverStatus('Ready');
       }
+    }
+
+
+    if ((url.pathname === '/api/commitments/10' || url.pathname === '/api/commitments/100') && req.method === 'GET') {
+      const tierId: TierId = url.pathname.endsWith('/100') ? '100' : '10';
+      const t = await syncTierState(tierId);
+      return sendJson(res, 200, { tier: tierId, zkAppAddress: t.zkAppAddress ? t.zkAppAddress.toBase58() : '', nextIndex: t.nextIndex, commitments: t.commitments, nullifiers: t.nullifiers, recentRoots: t.recentRoots, treeSynced: t.treeSynced });
+    }
+    if (url.pathname === '/api/record-pending-commitment' && req.method === 'POST') {
+      const { tier, leafIndex, commitment } = JSON.parse(await readBody(req));
+      const tierId: TierId = tier === '100' ? '100' : '10';
+      if (leafIndex != null && commitment) {
+        const ledger = loadTierLedger(tierId);
+        ledger.pending = ledger.pending || {};
+        ledger.pending[String(leafIndex)] = String(commitment);
+        saveTierLedger(tierId, ledger);
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+    if (url.pathname === '/api/blind-relay' && req.method === 'POST') {
+      const { txJson, tier } = JSON.parse(await readBody(req, 256 * 1024));
+      const tierId: TierId = tier === '100' ? '100' : '10';
+      const { txHash } = await signAndBroadcastBlindTx(txJson, tierId);
+      return sendJson(res, 200, { hash: txHash, tier: tierId, blind: true });
+    }
+    if (url.pathname === '/api/blind-queue' && req.method === 'POST') {
+      const { txJson, tier, maxDelaySeconds, minPoolDeposits } = JSON.parse(await readBody(req, 256 * 1024));
+      const tierId: TierId = tier === '100' ? '100' : '10';
+      const { nullifier } = validateBlindWithdrawalTx(txJson, tierId);
+      const minWaitMs = 15_000;
+      const maxWaitMs = Math.max(minWaitMs, Number(maxDelaySeconds || 60) * 1000);
+      const job: QueuedWithdrawal = {
+        id: `wd-${Date.now().toString(36)}`, tier: tierId, blind: true,
+        provedTxJson: typeof txJson === 'string' ? txJson : JSON.stringify(txJson), nullifier,
+        executeAfter: Date.now() + minWaitMs + crypto.randomInt(0, Math.max(1, maxWaitMs - minWaitMs) + 1),
+        minPoolDeposits: Math.max(1, Number(minPoolDeposits || 1)), status: 'queued', attempts: 0, createdAt: new Date().toISOString(),
+      };
+      const queue = loadQueue().filter((q) => !(q.nullifier && q.nullifier === nullifier && q.status !== 'completed'));
+      queue.push(job); saveQueue(queue);
+      return sendJson(res, 200, { id: job.id, tier: tierId, blind: true, executeAfter: job.executeAfter, minPoolDeposits: job.minPoolDeposits });
     }
 
     if (url.pathname === '/api/relay-withdraw' && req.method === 'POST') {
@@ -1190,7 +1296,7 @@ const server = http.createServer(async (req, res) => {
       );
       saveQueue(filtered);
       const sanitized = filtered.map(
-        ({ note: _n, leafIndex: _l, recipientAddress: _r, nullifier: _u, ...rest }) => rest
+        ({ note: _n, provedTxJson: _p, leafIndex: _l, recipientAddress: _r, nullifier: _u, ...rest }) => rest
       );
       return sendJson(res, 200, {
         ok: true,

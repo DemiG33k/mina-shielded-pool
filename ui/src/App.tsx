@@ -1,6 +1,6 @@
 import NoteInspector from './NoteInspector';
 import forge from 'node-forge';
-import { useEffect, useState, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import './App.css';
 
 type TierId = '10' | '100';
@@ -178,6 +178,37 @@ export default function App() {
   const [withdrawStatus, setWithdrawStatus] = useState('');
   const [withdrawTxHash, setWithdrawTxHash] = useState('');
 
+
+  type ExecutionMode = 'browser-blind' | 'browser-self' | 'pi-server';
+  const [execMode, setExecMode] = useState<ExecutionMode>('browser-blind');
+  const workerRef = useRef<Worker | null>(null);
+  const pendingWorkerRef = useRef<Record<string, { resolve: (v: any) => void; reject: (e: Error) => void; onProgress?: (m: string) => void }>>({});
+
+  function runWorkerTask(action: string, payload: any, onProgress?: (msg: string) => void): Promise<any> {
+    if (!workerRef.current) {
+      workerRef.current = new Worker(new URL('./zk-worker.ts', import.meta.url), { type: 'module' });
+      workerRef.current.onmessage = (ev: MessageEvent) => {
+        const { id, type, data, error, message } = ev.data || {};
+        const entry = pendingWorkerRef.current[id];
+        if (!entry) return;
+        if (type === 'progress' && entry.onProgress && message) {
+          entry.onProgress(message);
+        } else if (type === 'result') {
+          delete pendingWorkerRef.current[id];
+          entry.resolve(data);
+        } else if (type === 'error') {
+          delete pendingWorkerRef.current[id];
+          entry.reject(new Error(error || 'Worker error'));
+        }
+      };
+    }
+    const reqId = `wk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise((resolve, reject) => {
+      pendingWorkerRef.current[reqId] = { resolve, reject, onProgress };
+      workerRef.current!.postMessage({ id: reqId, action, payload });
+    });
+  }
+
   const activePool: TierInfo | undefined = pool?.tiers?.[selectedTier];
 
   async function refreshPool() {
@@ -292,28 +323,58 @@ export default function App() {
     }
   }
 
+
   async function handleShield() {
-    if (!activePool || !walletAddr || !activePool.circuitReady || busy) return;
+    if (!activePool || !walletAddr || busy) return;
+    if (execMode === 'pi-server' && !activePool.circuitReady) return;
     setDepositTxHash('');
     setBusy(true);
     try {
-      setDepositStatus(`Step 1/3 (${activePool.label}): Connecting to local relayer prover...`);
-      const res = await fetch('/api/build-deposit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ depositorAddress: walletAddr, tier: selectedTier }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to build deposit');
+      let txJson: any;
+      let noteObj: any;
 
-      await downloadNoteFile(data.note);
+      if (execMode === 'pi-server') {
+        setDepositStatus(`Step 1/3 (${activePool.label}): Connecting to local relayer prover...`);
+        const res = await fetch('/api/build-deposit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ depositorAddress: walletAddr, tier: selectedTier }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to build deposit');
+        txJson = data.txJson;
+        noteObj = data.note;
+      } else {
+        const resData = await runWorkerTask(
+          'buildDeposit',
+          {
+            tier: selectedTier,
+            zkAppAddress: activePool.zkAppAddress,
+            depositorAddress: walletAddr,
+            denomination: activePool.denomination,
+            originUrl: window.location.origin,
+          },
+          (msg) => setDepositStatus(msg)
+        );
+        txJson = resData.txJson;
+        noteObj = resData.note;
+        try {
+          await fetch('/api/record-pending-commitment', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tier: selectedTier, leafIndex: noteObj.leafIndex, commitment: noteObj.commitment }),
+          });
+        } catch {}
+      }
+
+      await downloadNoteFile(noteObj);
       setDepositStatus(
         `Secret note downloaded! Approve the ${activePool.label} transaction in Auro Wallet...`
       );
 
       const mina = (window as any).mina;
       const sent = await mina.sendTransaction({
-        transaction: data.txJson,
+        transaction: txJson,
         feePayer: { fee: 0.1, memo: `Shield ${activePool.label}` },
       });
 
@@ -347,8 +408,10 @@ export default function App() {
     reader.readAsText(file);
   }
 
+
   async function handleUnshield() {
-    if (!activePool || !activePool.circuitReady || busy) return;
+    if (!activePool || busy) return;
+    if (execMode === 'pi-server' && !activePool.circuitReady) return;
     setWithdrawTxHash('');
     setBusy(true);
     try {
@@ -366,6 +429,99 @@ export default function App() {
 
       if (!recipientAddr.startsWith('B62')) {
         throw new Error('Enter a valid Mina B62q... recipient address.');
+      }
+
+      if (execMode === 'browser-self') {
+        if (!walletAddr) {
+          throw new Error('Connect your funded burner Auro Wallet first to self-relay (0 MINA fee).');
+        }
+        const built = await runWorkerTask(
+          'buildWithdrawal',
+          {
+            tier: selectedTier,
+            zkAppAddress: activePool.zkAppAddress,
+            note: parsedNote,
+            recipientAddress: recipientAddr.trim(),
+            feePayerAddress: walletAddr,
+            relayerAddress: walletAddr,
+            relayerFeeNanomina: '0',
+            originUrl: window.location.origin,
+          },
+          (msg) => setWithdrawStatus(msg)
+        );
+        setWithdrawStatus('Approve self-relayed withdrawal in Auro Wallet (0 MINA relayer fee)...');
+        const mina = (window as any).mina;
+        const sent = await mina.sendTransaction({
+          transaction: built.txJson,
+          feePayer: { fee: 0.1, memo: `Unshield ${activePool.label} Self-Relay` },
+        });
+        setNoteInput('');
+        setUnlockPassphrase('');
+        setGeneratedWallet(null);
+        if (sent?.hash) {
+          setWithdrawTxHash(sent.hash);
+          setWithdrawStatus('Self-relayed withdrawal broadcast via Auro (0 MINA relayer fee) & local note wiped!');
+        }
+        setTimeout(() => { refreshPool(); refreshWalletBalance(walletAddr); }, 10000);
+        return;
+      }
+
+      if (execMode === 'browser-blind') {
+        if (!pool?.relayerAddress) {
+          throw new Error('Pi blind relayer address unavailable — switch to Browser Self-Relay (Auro) or Pi Server.');
+        }
+        const built = await runWorkerTask(
+          'buildWithdrawal',
+          {
+            tier: selectedTier,
+            zkAppAddress: activePool.zkAppAddress,
+            note: parsedNote,
+            recipientAddress: recipientAddr.trim(),
+            feePayerAddress: pool.relayerAddress,
+            relayerAddress: pool.relayerAddress,
+            relayerFeeNanomina: activePool.relayerFee || '1200000000',
+            originUrl: window.location.origin,
+          },
+          (msg) => setWithdrawStatus(msg)
+        );
+
+        if (delaySeconds > 0 || minCrowd > 1) {
+          setWithdrawStatus('Submitting pre-proved blind withdrawal to Pi stealth queue...');
+          const bqRes = await fetch('/api/blind-queue', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              txJson: built.txJson,
+              tier: selectedTier,
+              maxDelaySeconds: delaySeconds,
+              minPoolDeposits: minCrowd,
+            }),
+          });
+          const bqData = await bqRes.json();
+          if (!bqRes.ok) throw new Error(bqData.error || 'Blind queue rejected withdrawal');
+          setNoteInput('');
+          setUnlockPassphrase('');
+          setGeneratedWallet(null);
+          setWithdrawStatus(`Queued blind ${bqData.tier} MINA withdrawal (executes after ${new Date(bqData.executeAfter).toLocaleTimeString()}).`);
+          await refreshPool();
+          return;
+        }
+
+        setWithdrawStatus('Sending zero-knowledge proof to blind Pi relayer...');
+        const brRes = await fetch('/api/blind-relay', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ txJson: built.txJson, tier: selectedTier }),
+        });
+        const brData = await brRes.json();
+        if (!brRes.ok) throw new Error(brData.error || 'Blind relayer rejected withdrawal');
+        setNoteInput('');
+        setUnlockPassphrase('');
+        setGeneratedWallet(null);
+        setWithdrawTxHash(brData.hash);
+        setWithdrawStatus('Blind withdrawal broadcast by Pi relayer (secrets never left your browser) & note wiped!');
+        setTimeout(refreshPool, 10000);
+        return;
       }
 
       if (delaySeconds > 0 || minCrowd > 1) {
@@ -521,6 +677,31 @@ export default function App() {
         </div>
       </div>
 
+
+      <div className="tier-bar">
+        <span>v3 Proving & Relay Mode</span>
+        <div className="tier-pills">
+          <button
+            className={execMode === 'browser-blind' ? 'tier-pill active' : 'tier-pill'}
+            onClick={() => setExecMode('browser-blind')}
+          >
+            Browser Prover + Blind Pi (0 MINA Burner)
+          </button>
+          <button
+            className={execMode === 'browser-self' ? 'tier-pill active' : 'tier-pill'}
+            onClick={() => setExecMode('browser-self')}
+          >
+            Browser Self-Relay (Auro · 0 MINA Fee)
+          </button>
+          <button
+            className={execMode === 'pi-server' ? 'tier-pill active' : 'tier-pill'}
+            onClick={() => setExecMode('pi-server')}
+          >
+            Pi 4 Server Prover
+          </button>
+        </div>
+      </div>
+
       <section className="stats-grid">
         <div className="stat-card">
           <label>{selectedTier} MINA Pool TVL</label>
@@ -560,7 +741,7 @@ export default function App() {
               ? 'Ready'
               : 'Compiling...'}
           </strong>
-          <span>{pool?.proxyActive ? 'Proxy Active · Pi 4 Prover' : 'Pi 4 Native Prover'}</span>
+          <span>{execMode === 'browser-self' ? 'Browser Worker + Auro Self-Relay' : execMode === 'browser-blind' ? 'Browser Worker + Blind Pi Relayer' : pool?.proxyActive ? 'Proxy Active · Pi 4 Prover' : 'Pi 4 Native Prover'}</span>
         </div>
       </section>
 
@@ -655,15 +836,15 @@ export default function App() {
             ) : (
               <button
                 className="btn-action"
-                disabled={!circuitReady || busy || activePool.treeSynced === false}
+                disabled={(execMode === 'pi-server' && !circuitReady) || busy || (execMode === 'pi-server' && activePool.treeSynced === false)}
                 onClick={handleShield}
               >
-                {!circuitReady
+                {execMode === 'pi-server' && !circuitReady
                   ? `Loading ${selectedTier} MINA ZK Circuit...`
-                  : activePool.treeSynced === false
+                  : execMode === 'pi-server' && activePool.treeSynced === false
                   ? 'Sync Deposit Note Above First'
                   : busy
-                  ? 'Generating Proof on Pi 4...'
+                  ? (execMode === 'pi-server' ? 'Generating Proof on Pi 4...' : 'Proving in Browser Worker...')
                   : notePassphrase.trim()
                   ? `Generate Encrypted Note & Shield ${selectedTier} MINA`
                   : `Generate Secret & Shield ${selectedTier} MINA`}
@@ -792,22 +973,22 @@ export default function App() {
 
             <div className="summary-row">
               <span>Relayer Fee (Covers Gas + New Account)</span>
-              <span>1.2 MINA</span>
+              <span>{execMode === 'browser-self' ? '0.0 MINA (Auro Gas Only)' : '1.2 MINA'}</span>
             </div>
             <div className="summary-row">
               <span>Net Anonymous Payout</span>
-              <strong>{activePool.netPayout} MINA</strong>
+              <strong>{execMode === 'browser-self' ? `${selectedTier}.0` : activePool.netPayout} MINA</strong>
             </div>
 
             <button
               className="btn-action"
-              disabled={!circuitReady || !noteInput || !recipientAddr || busy}
+              disabled={(execMode === 'pi-server' && !circuitReady) || !noteInput || !recipientAddr || busy}
               onClick={handleUnshield}
             >
-              {!circuitReady
+              {execMode === 'pi-server' && !circuitReady
                 ? `Loading ${selectedTier} MINA ZK Circuit...`
                 : busy
-                ? 'Processing on Pi 4...'
+                ? (execMode === 'pi-server' ? 'Processing on Pi 4...' : 'Proving in Browser Worker...')
                 : delaySeconds > 0 || minCrowd > 1
                 ? `Schedule ${selectedTier} MINA Stealth Withdrawal`
                 : `Prove & Relay ${selectedTier} MINA Withdrawal`}
